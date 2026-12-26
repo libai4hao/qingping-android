@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">清屏</string>
+    <string name="accessibility_service_name">清屏广告辅助服务</string>
+    <string name="accessibility_service_description">仅对用户勾选的应用检查可访问界面节点，尝试点击开屏跳过控件，并在广告点击后误跳到浏览器或应用商店时返回。</string>
+    <string name="accessibility_service_summary">清屏：本地识别勾选应用中的开屏跳过控件和疑似广告跳转。</string>
+</resources>

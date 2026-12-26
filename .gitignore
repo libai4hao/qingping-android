@@ -1,0 +1,16 @@
+# Gradle / build outputs
+.gradle/
+build/
+**/build/
+.kotlin/
+*.iml
+.idea/
+local.properties
+captures/
+.cxx/
+.externalNativeBuild/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
