@@ -35,7 +35,7 @@
 - 性能：仅首次/手动刷新时重扫应用列表并加载图标，从其他界面返回不再重复扫包；勾选状态变化时不再触发多余广播；列表滚动位置随 Activity 重建自动恢复。
 - 健壮性：旋转/字体缩放/分屏后恢复搜索词与筛选开关；系统浮层与输入法窗口不计入应用切换（WSC 忽略、WATCH_REDIRECT 与摇一摇轮询继续观察，不再中断开屏会话）。
 - 隐私：服务与界面调试日志仅在 debuggable 构建输出，release 不打印界面文字。
-- 版本：`versionCode 2` / `versionName 0.1.1`；`QingPingDb.onUpgrade` 补 TODO 迁移提示。
+- 版本：`versionCode 2` / `versionName 0.1.1`；`QingPingDb.onUpgrade` 补 TODO 迁移提示。（历史条目：TODO 注释已在后续版本移除，当前 `onUpgrade` 为正式的 v1→v2→v3 增量迁移。）
 
 ## 0.1.2 变更（2026-12-27：拦截日志页）
 
@@ -86,3 +86,26 @@
 - 未处理（记录备查）：统计页/日志页入口按钮触控高度偏小（约 30–44dp，未到 48dp）仅影响手感；安装覆盖后首页首次刷新可能瞬时显示「服务未启用」（系统重新绑定无障碍服务时序，回桌面重进即恢复）；`AccessibilityNodeInfo.recycle` 在 API 33+ 已废弃（为 minSdk 23 保留）；30 分钟长时运行/耗电对比、原生信息流「广告」条目误判与 CTA→浏览器 2.5s 返回链路真机仍待补测；P4（服务拆分/git+CI）未做。
 - 版本：`versionCode 5` / `versionName 0.1.4`；单测 21/21；debug 894,524 B、release-unsigned 59,077 B（02:53）。
 - 真机（Android 17 / ColorOS）：安装 0.1.4 成功；首页 119 应用、首次加载 1993ms；统计页显示「‹ 返回 / 拦截统计 / 日志」，点「清空统计」弹确认框、取消后数据不变（累计 9 次）；点「‹ 返回」回首页；日志页正常打开无崩溃；`AndroidRuntime:E` 无记录；prefs 维持 `{com.zhihu.android}`、摇一摇空、无障碍启用。
+
+## 0.1.5 变更（2026-12-27：0.1.4 代码评审问题处理）
+
+对应《2026-12-27-QingPing-Android-0.1.4-代码评审报告.md》的 P1×4 / P2×4 / P3 各项；未改动的遗留项：P4（服务拆分与状态机抽纯函数）继续顺延。
+
+- **P1-1 多候选跳过**：新增纯函数 `SkipCandidatePolicy`（`rank`/`accepted`：显式广告特征 3 > 右上角位置 2 > 全树扫描时屏幕有广告标记 1 > 不接受 0）；`handleSplashEvent` 的文本查找与全树扫描都改为收集最多 `MAX_SKIP_CANDIDATES=8` 个**可见**候选（`findSkipCandidatesByText` 去重、`scanWindow` 返回候选列表），排序后逐个尝试，第一个被拒不再挡住后面的真正跳过按钮；`matchedSkipLabel` 补 `isEditable` 排除，与 `scanWindow` 对齐；`passiveLookupIfDue` 同样使用多候选（仍只认显式广告特征文案）。节点回收：未入选节点当场 recycle，入选节点由调用方 `recycleCandidates` 统一回收。
+- **P1-2 点击归因扩圈**：`isSuspectedAdClick` 沿被点节点向上 ≤2 层祖先先检查跳过/关闭文案（任一命中即排除，祖先节点提前登记到 `ancestors` 保证提前 return 也回收），再在被点节点自身子树 + 面积 ≤半屏（`MAX_ATTRIBUTION_ANCESTOR_AREA_RATIO=0.5`）的祖先的限面子树（每棵 ≤30 节点、深度 ≤6）里找广告标记；超过半屏的滚动/整页容器不参与，避免回到整屏判定。
+- **P1-3 跳转目标补全**：`queryRedirectTargets` 增加 `market://details?id=…` + BROWSABLE 查询（`<queries>` 新增 market intent），硬编码清单补齐华为/荣耀/小米/vivo/OPPO/应用宝/豌豆荚/三星商店及华为/vivo/OPPO/QQ 浏览器等；保留 `com.miui.packageinstaller`（安装确认页，广告触发安装流程时也返回）并注释说明。
+- **P1-4 节流与摇一摇心跳**：SPLASH 的文本查找新增 200ms 节流（`TEXT_LOOKUP_THROTTLE_MS`），与全树扫描 650ms 节流分别计时，`scheduleTrailingScan` 按两项中较早到期者补扫，`trailingScanRunnable` 不再篡改 `lastScanAt`；`shakeRunnable` 在 `WATCH_REDIRECT` 期间只保持 200ms 心跳不做判定，Watch 结束回到 SPLASH 后继续生效。
+- **P2-1 桌面确认健壮性**：`homeConfirmRunnable` 取不到活动窗口时重试 150ms×2 次（`HOME_CONFIRM_RETRY_MS` / `MAX_HOME_CONFIRM_RETRIES`），仍取不到则 `foregroundPackage=null` + `enterIdle()` 保守按已离开处理；取到后按 home / 仍停在原目标应用（保持现状）/ 其他已勾选应用（进入 SPLASH）/ 其他应用（IDLE）四分支处理；`enterSplash` / `enterIdle` 统一 `cancelHomeConfirm()` 清理 pending 标志与重试计数。
+- **P2-2 服务生命周期**：`onServiceConnected` 先 `removeCallbacksAndMessages(null)` + `enterIdle()` + `foregroundPackage=null` 再加载配置，避免同实例重连残留旧状态/定时器；`onInterrupt` 改为 `enterIdle()` + 清 `foregroundPackage`。
+- **P2-3 统计口径文案**：统计页「最近 24 小时：N 次」改为「最近 24 小时日志：N 条」，统计页/日志页清空确认文案说明该数字取自日志表（清空统计不影响、清空日志归零）。
+- **P2-4 API<33 广播校验**：Manifest 声明 `com.qingping.guard.permission.INTERNAL`（protectionLevel=signature），API<33 注册 `targetUpdateReceiver` 时带该发送方权限；API 33+ 维持 `RECEIVER_NOT_EXPORTED`。
+- **P3**：
+  1. `MainActivity.updateFilterHint` 增加 `loading` 判定：恢复搜索词/已勾选 Tab 且列表尚在加载时先显示「正在读取应用列表…」，不再闪现「没有匹配/没有已勾选」空态。
+  2. `QingPingUi.applySystemBarInsets` 底部取 `max(systemBars.bottom, ime.bottom)`（API 30+）；MainActivity Manifest 加 `windowSoftInputMode="adjustResize"`。
+  3. `GuardRuntime` 改为单个 `@Volatile var lastAction: LastAction?` 不可变快照（data class），首页状态卡同步读取。
+  4. 触控高度：`qpTextButton` `minHeight=48dp`，日志筛选 chip `minHeight=48dp`，首页 Tab 上下 padding 提到 14dp；Tab 容器改为 `isClickable/isFocusable/isSelected` + `contentDescription`（子 TextView 设为 IMPORTANT_FOR_ACCESSIBILITY_NO）以播报选中态；删除无调用的 `qpPrimaryButton`。
+  5. 单测新增 `SkipCandidatePolicyTest`（3 个用例）与 `LogFiltersTest.dayLabelAcrossDstStillTodayYesterday`（美东夏令时 23h/25h 日）。
+  6. 文档同步：README 版本/统计文案/SPLASH·PASSIVE·WATCH 描述/点击归因/日志页入口与能力/`<queries>` 表；`docs/ANDROID_PERMISSION_AND_LIMITS.md` 状态机与轮询说明；`Pinyin.kt` 过时注释（不再引用不存在的 `AndroidPinyin.kt`，说明 `Any?` 规避 API<29 类校验的原因）。
+- **版本**：`versionCode 6` / `versionName 0.1.5`。
+- **验证（2026-12-27，本机离线用缓存 Gradle 8.14.5 执行）**：`:app:testDebugUnitTest` 25/25 通过（AppFilter 9、LogFilters 3、LogKind 2、Pinyin 3、SkipCandidatePolicy 3、SkipRules 5）；`:app:assembleDebug` 成功（900,499 B）、`:app:assembleRelease`（R8 + 资源压缩）成功（61,333 B）。编译告警仅剩 `AccessibilityNodeInfo.recycle()` 在 API 33+ 的废弃提示（为兼容 minSdk 23 保留）。
+- **尚未完成真机验证**（本机未连接 Android 设备）：重点回归——多候选跳过（含首个候选不可见/不可点场景）、信息流广告 CTA 点击→2.5s 返回、国内商店跳转返回、SPLASH 期间耗电/事件频率、桌面确认（回桌面再进同一应用仍进 SPLASH）、API<33 设备配置广播正常生效、软键盘弹出时列表底部不被遮挡、TalkBack 播报 Tab 选中态。

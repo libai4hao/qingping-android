@@ -7,7 +7,9 @@ import java.util.Locale
 
 /**
  * 拼音键的纯 Kotlin 部分（可 JVM 单测）：把带声调的拼音串（如 "zhī hū"）规整为
- * 全拼 "zhihu" 与首字母 "zh"。设备端由 AndroidPinyin.kt 用系统 ICU 转写得到原始拼音串。
+ * 全拼 "zhihu" 与首字母 "zh"。
+ * 设备端转写由下方 [devicePinyinKeys] 用系统 ICU 的 Han-Latin 音译完成（API 29+）；
+ * 共享转写器刻意用 Any? 持有，避免 API < 29 设备在类校验阶段解析 android.icu.text.Transliterator。
  */
 internal fun normalizePinyin(raw: String): Pair<String, String> {
     if (raw.isEmpty()) return "" to ""

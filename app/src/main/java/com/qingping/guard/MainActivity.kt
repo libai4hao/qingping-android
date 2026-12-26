@@ -93,6 +93,8 @@ class MainActivity : Activity() {
     private lateinit var tabSelected: TextView
     private lateinit var tabIndicatorAll: View
     private lateinit var tabIndicatorSelected: View
+    private lateinit var allTabColumn: LinearLayout
+    private lateinit var selectedTabColumn: LinearLayout
     private lateinit var appAdapter: AppAdapter
 
     private enum class AppTab { ALL, SELECTED }
@@ -242,12 +244,15 @@ class MainActivity : Activity() {
         tabAll = TextView(this).apply {
             textSize = 15f
             gravity = Gravity.CENTER
-            setPadding(0, qpDp(10), 0, qpDp(10))
+            setPadding(0, qpDp(14), 0, qpDp(14))
+            // 朗读交给外层可点击的 Tab 容器（带 contentDescription 与 isSelected），子标题不重复朗读
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         tabSelected = TextView(this).apply {
             textSize = 15f
             gravity = Gravity.CENTER
-            setPadding(0, qpDp(10), 0, qpDp(10))
+            setPadding(0, qpDp(14), 0, qpDp(14))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         tabIndicatorAll = View(this).apply {
             setBackgroundColor(QingPingColors.ACCENT)
@@ -257,14 +262,18 @@ class MainActivity : Activity() {
             setBackgroundColor(QingPingColors.ACCENT)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, qpDp(2))
         }
-        val allTabColumn = LinearLayout(this).apply {
+        allTabColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            isClickable = true
+            isFocusable = true
             setOnClickListener { selectTab(AppTab.ALL) }
         }
         allTabColumn.addView(tabAll, matchWidth())
         allTabColumn.addView(tabIndicatorAll)
-        val selectedTabColumn = LinearLayout(this).apply {
+        selectedTabColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            isClickable = true
+            isFocusable = true
             setOnClickListener { selectTab(AppTab.SELECTED) }
         }
         selectedTabColumn.addView(tabSelected, matchWidth())
@@ -359,14 +368,21 @@ class MainActivity : Activity() {
 
     private fun updateTabs() {
         val onSelectedTab = currentTab == AppTab.SELECTED
-        tabAll.text = "全部应用（${appAdapter.totalCount()}）"
-        tabSelected.text = "已勾选（${selectedSet.size}）"
+        val total = appAdapter.totalCount()
+        val selectedCount = selectedSet.size
+        tabAll.text = "全部应用（$total）"
+        tabSelected.text = "已勾选（$selectedCount）"
         tabAll.setTextColor(if (onSelectedTab) QingPingColors.SECONDARY else QingPingColors.ACCENT)
         tabSelected.setTextColor(if (onSelectedTab) QingPingColors.ACCENT else QingPingColors.SECONDARY)
         tabAll.setTypeface(null, if (onSelectedTab) Typeface.NORMAL else Typeface.BOLD)
         tabSelected.setTypeface(null, if (onSelectedTab) Typeface.BOLD else Typeface.NORMAL)
         tabIndicatorAll.visibility = if (onSelectedTab) View.INVISIBLE else View.VISIBLE
         tabIndicatorSelected.visibility = if (onSelectedTab) View.VISIBLE else View.INVISIBLE
+        // TalkBack：Tab 容器承担朗读，isSelected 让系统播报“已选中”
+        allTabColumn.isSelected = !onSelectedTab
+        selectedTabColumn.isSelected = onSelectedTab
+        allTabColumn.contentDescription = "全部应用，$total 个"
+        selectedTabColumn.contentDescription = "已勾选，$selectedCount 个"
     }
 
     private fun updateFilterHint() {
@@ -374,9 +390,11 @@ class MainActivity : Activity() {
         val q = searchQuery.trim()
         val onSelectedTab = currentTab == AppTab.SELECTED
         val hasFilter = q.isNotEmpty() || onSelectedTab
+        val loading = appsLoading && appAdapter.totalCount() == 0
         updateTabs()
         clearSearchBtn.visibility = if (searchQuery.isEmpty()) View.GONE else View.VISIBLE
-        val showEmptyHint = hasFilter && visibleCount == 0
+        // 加载中即使恢复了搜索词/Tab（当前没有可见行）也先显示加载态，不显示“没有匹配/没有已勾选”的空态
+        val showEmptyHint = !loading && hasFilter && visibleCount == 0
         filterHint.visibility = if (showEmptyHint) View.VISIBLE else View.GONE
         appsHint.visibility = if (showEmptyHint) View.GONE else View.VISIBLE
         if (showEmptyHint) {
@@ -389,7 +407,7 @@ class MainActivity : Activity() {
             return
         }
         // 列表还在后台加载时给出提示
-        appsHint.text = if (appAdapter.totalCount() == 0 && appsLoading) "正在读取应用列表…" else APPS_HINT
+        appsHint.text = if (loading) "正在读取应用列表…" else APPS_HINT
     }
 
     private fun hideKeyboard(view: View) {
@@ -404,12 +422,11 @@ class MainActivity : Activity() {
         if (enabled) {
             statusMain.text = "服务已启用 · 监控 ${selectedSet.size} 个应用"
             statusAction.text = "管理"
+            val last = GuardRuntime.lastAction
             val stateText = GuardRuntime.stateLabel(GuardRuntime.state)
-            val lastAt = GuardRuntime.lastActionAt
-            val kind = GuardRuntime.lastActionKind
-            statusSub.text = if (lastAt > 0L && kind != null) {
-                val who = GuardRuntime.lastActionLabel ?: GuardRuntime.lastActionPkg.orEmpty()
-                "最近：${DateFormat.format("HH:mm", Date(lastAt))} $who · ${interceptKindLabel(kind)} · 当前${stateText}"
+            statusSub.text = if (last != null) {
+                val who = last.appLabel.ifEmpty { last.packageName }
+                "最近：${DateFormat.format("HH:mm", Date(last.at))} $who · ${interceptKindLabel(last.kind)} · 当前${stateText}"
             } else {
                 "当前${stateText} · 本次会话暂无拦截记录"
             }

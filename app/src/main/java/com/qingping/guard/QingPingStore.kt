@@ -191,7 +191,7 @@ class QingPingDb private constructor(context: Context) :
         return result
     }
 
-    /** 统计页顶部总览：各计数合计 + 最近 24 小时拦截日志条数。 */
+    /** 统计页顶部总览：各计数合计（app_stats）+ 最近 24 小时日志条数（intercept_log；清空统计不影响、清空日志会归零）。 */
     @Synchronized
     fun summary(now: Long = System.currentTimeMillis()): StatsSummary {
         var total = 0

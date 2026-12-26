@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- 仅本应用（同签名）可发送内部配置更新广播；API < 33 注册接收器时用于校验发送方 -->
+    <permission
+        android:name="com.qingping.guard.permission.INTERNAL"
+        android:protectionLevel="signature" />
+
     <!-- Android 11+：只查询带桌面启动入口的应用，避免申请 QUERY_ALL_PACKAGES。 -->
     <queries>
         <intent>
@@ -17,6 +22,12 @@
             <category android:name="android.intent.category.BROWSABLE" />
             <data android:scheme="https" />
         </intent>
+        <!-- 应用商店：用于动态枚举本机可处理 market:// 的商店（补足硬编码清单） -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="market" />
+        </intent>
     </queries>
 
     <application
@@ -27,7 +38,8 @@
 
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

@@ -1,5 +1,13 @@
 package com.qingping.guard
 
+/** 最近一次成功拦截动作的不可变快照：一次写入整组字段，避免 UI 读到 kind 与 label/时间不一致的组合。 */
+data class LastAction(
+    val kind: String,
+    val packageName: String,
+    val appLabel: String,
+    val at: Long
+)
+
 /**
  * 无障碍服务在同一进程内暴露的只读运行态快照，供首页状态卡展示「服务在干嘛 / 最近一次拦截」。
  * 只保存内存态，不落盘：进程被杀后自然清空，重新启用服务后从空状态开始。
@@ -14,22 +22,10 @@ object GuardRuntime {
     var state: String = STATE_IDLE
 
     @Volatile
-    var lastActionKind: String? = null
-
-    @Volatile
-    var lastActionPkg: String? = null
-
-    @Volatile
-    var lastActionLabel: String? = null
-
-    @Volatile
-    var lastActionAt: Long = 0L
+    var lastAction: LastAction? = null
 
     fun recordAction(kind: String, pkg: String, label: String, at: Long) {
-        lastActionKind = kind
-        lastActionPkg = pkg
-        lastActionLabel = label
-        lastActionAt = at
+        lastAction = LastAction(kind, pkg, label, at)
     }
 
     /** 状态机中文描述：首页状态卡展示用。 */

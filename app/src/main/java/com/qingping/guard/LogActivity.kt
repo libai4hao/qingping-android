@@ -104,6 +104,7 @@ class LogActivity : Activity() {
                 textSize = 13f
                 gravity = Gravity.CENTER
                 setPadding(qpDp(12), qpDp(6), qpDp(12), qpDp(6))
+                minHeight = qpDp(48)
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
@@ -207,7 +208,7 @@ class LogActivity : Activity() {
     private fun confirmClearLogs() {
         AlertDialog.Builder(this)
             .setTitle("清空拦截日志？")
-            .setMessage("只删除日志记录，不会更改统计数据与已勾选的应用。")
+            .setMessage("只删除日志记录，不会更改统计数据与已勾选的应用；统计页的「最近 24 小时日志」取自日志表，会随之归零。")
             .setNegativeButton("取消", null)
             .setPositiveButton("清空") { _, _ ->
                 ioExecutor.execute {

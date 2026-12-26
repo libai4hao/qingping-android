@@ -80,7 +80,7 @@ class StatsActivity : Activity() {
         summaryLine = qpText("开屏跳过 0 · 跳转返回 0 · 摇一摇返回 0", 13f, QingPingColors.SECONDARY).apply {
             setPadding(0, qpDp(6), 0, 0)
         }
-        summaryRecent = qpText("最近 24 小时：0 次", 12f, QingPingColors.HINT).apply {
+        summaryRecent = qpText("最近 24 小时日志：0 条", 12f, QingPingColors.HINT).apply {
             setPadding(0, qpDp(4), 0, 0)
         }
         summaryCard.addView(summaryTitle, matchWidth())
@@ -144,7 +144,7 @@ class StatsActivity : Activity() {
     private fun render(summary: StatsSummary, rows: List<AppStat>, icons: Map<String, Drawable?>) {
         summaryTitle.text = "累计拦截 ${summary.total} 次"
         summaryLine.text = "开屏跳过 ${summary.splashSkipped} · 跳转返回 ${summary.redirectRecovered} · 摇一摇返回 ${summary.shakeReturned}"
-        summaryRecent.text = "最近 24 小时：${summary.last24h} 次"
+        summaryRecent.text = "最近 24 小时日志：${summary.last24h} 条"
         adapter.submit(rows, icons)
         emptyHint.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
     }
@@ -152,7 +152,7 @@ class StatsActivity : Activity() {
     private fun confirmClear() {
         AlertDialog.Builder(this)
             .setTitle("清空统计？")
-            .setMessage("只清除按应用的累计计数，不会删除拦截日志，也不会更改已勾选的应用。")
+            .setMessage("只清除按应用的累计计数，不会删除拦截日志（页面上的「最近 24 小时日志」取自日志表，不随统计清空变化），也不会更改已勾选的应用。")
             .setNegativeButton("取消", null)
             .setPositiveButton("清空") { _, _ ->
                 ioExecutor.execute {

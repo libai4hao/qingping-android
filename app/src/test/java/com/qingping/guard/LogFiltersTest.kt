@@ -42,4 +42,18 @@ class LogFiltersTest {
         assertEquals("2026-12-25", logDayLabel(at(2026, 12, 25, 12, 0), now, tz))
         assertEquals("2025-12-27", logDayLabel(at(2025, 12, 27, 12, 0), now, tz))
     }
+
+    @Test
+    fun dayLabelAcrossDstStillTodayYesterday() {
+        val ny = TimeZone.getTimeZone("America/New_York")
+        fun atNy(year: Int, month: Int, day: Int, hour: Int, minute: Int): Long =
+            Calendar.getInstance(ny).apply {
+                clear()
+                set(year, month - 1, day, hour, minute, 0)
+            }.timeInMillis
+        // 2026-03-08 美东进入夏令时（当天 23 小时）；2026-11-01 退出夏令时（当天 25 小时）
+        assertEquals("昨天", logDayLabel(atNy(2026, 3, 8, 0, 30), atNy(2026, 3, 9, 0, 30), ny))
+        assertEquals("今天", logDayLabel(atNy(2026, 3, 9, 0, 5), atNy(2026, 3, 9, 0, 30), ny))
+        assertEquals("昨天", logDayLabel(atNy(2026, 11, 1, 0, 30), atNy(2026, 11, 2, 0, 30), ny))
+    }
 }

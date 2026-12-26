@@ -1,7 +1,6 @@
 package com.qingping.guard
 
 import android.content.Context
-import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.Gravity
@@ -49,8 +48,10 @@ internal fun applySystemBarInsets(root: View, horizontalPadding: Int) {
         val bottom: Int
         if (Build.VERSION.SDK_INT >= 30) {
             val bars = insets.getInsets(WindowInsets.Type.systemBars())
+            // targetSdk 35 强制 edge-to-edge 后系统不再自动为输入法让出空间：底部取系统栏与 IME 的较大值
+            val ime = insets.getInsets(WindowInsets.Type.ime())
             top = bars.top
-            bottom = bars.bottom
+            bottom = maxOf(bars.bottom, ime.bottom)
         } else {
             @Suppress("DEPRECATION")
             top = insets.systemWindowInsetTop
@@ -69,19 +70,6 @@ internal fun Context.qpText(text: CharSequence = "", sizeSp: Float = 14f, color:
         textSize = sizeSp
         setTextColor(color)
     }
-
-/** 主操作：蓝底白字圆角按钮。 */
-internal fun Context.qpPrimaryButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
-    text = label
-    textSize = 14f
-    setTextColor(Color.WHITE)
-    gravity = Gravity.CENTER
-    setPadding(qpDp(16), qpDp(10), qpDp(16), qpDp(10))
-    background = roundedBg(QingPingColors.ACCENT, 10)
-    isClickable = true
-    isFocusable = true
-    setOnClickListener { onClick() }
-}
 
 /** 次操作：白底描边圆角按钮；danger=true 时文字与描边用红色。 */
 internal fun Context.qpOutlineButton(label: String, danger: Boolean = false, onClick: () -> Unit): TextView = TextView(this).apply {
@@ -109,6 +97,7 @@ internal fun Context.qpTextButton(
     setTextColor(color)
     gravity = Gravity.CENTER_VERTICAL
     setPadding(qpDp(10), qpDp(8), qpDp(10), qpDp(8))
+    minHeight = qpDp(48)
     isClickable = true
     isFocusable = true
     setOnClickListener { onClick() }
