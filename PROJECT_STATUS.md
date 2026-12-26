@@ -89,7 +89,7 @@
 
 ## 0.1.5 变更（2026-12-27：0.1.4 代码评审问题处理）
 
-对应《2026-12-27-QingPing-Android-0.1.4-代码评审报告.md》的 P1×4 / P2×4 / P3 各项；未改动的遗留项：P4（服务拆分与状态机抽纯函数）继续顺延。
+对应《2026-12-27-QingPing-Android-0.1.4-代码评审报告.md》的 P1×4 / P2×4 / P3 各项；未改动的遗留项：P4（服务拆分与状态机抽纯函数）继续顺延（已在 0.1.6 完成）。
 
 - **P1-1 多候选跳过**：新增纯函数 `SkipCandidatePolicy`（`rank`/`accepted`：显式广告特征 3 > 右上角位置 2 > 全树扫描时屏幕有广告标记 1 > 不接受 0）；`handleSplashEvent` 的文本查找与全树扫描都改为收集最多 `MAX_SKIP_CANDIDATES=8` 个**可见**候选（`findSkipCandidatesByText` 去重、`scanWindow` 返回候选列表），排序后逐个尝试，第一个被拒不再挡住后面的真正跳过按钮；`matchedSkipLabel` 补 `isEditable` 排除，与 `scanWindow` 对齐；`passiveLookupIfDue` 同样使用多候选（仍只认显式广告特征文案）。节点回收：未入选节点当场 recycle，入选节点由调用方 `recycleCandidates` 统一回收。
 - **P1-2 点击归因扩圈**：`isSuspectedAdClick` 沿被点节点向上 ≤2 层祖先先检查跳过/关闭文案（任一命中即排除，祖先节点提前登记到 `ancestors` 保证提前 return 也回收），再在被点节点自身子树 + 面积 ≤半屏（`MAX_ATTRIBUTION_ANCESTOR_AREA_RATIO=0.5`）的祖先的限面子树（每棵 ≤30 节点、深度 ≤6）里找广告标记；超过半屏的滚动/整页容器不参与，避免回到整屏判定。
@@ -109,3 +109,21 @@
 - **版本**：`versionCode 6` / `versionName 0.1.5`。
 - **验证（2026-12-27，本机离线用缓存 Gradle 8.14.5 执行）**：`:app:testDebugUnitTest` 25/25 通过（AppFilter 9、LogFilters 3、LogKind 2、Pinyin 3、SkipCandidatePolicy 3、SkipRules 5）；`:app:assembleDebug` 成功（900,499 B）、`:app:assembleRelease`（R8 + 资源压缩）成功（61,333 B）。编译告警仅剩 `AccessibilityNodeInfo.recycle()` 在 API 33+ 的废弃提示（为兼容 minSdk 23 保留）。
 - **尚未完成真机验证**（本机未连接 Android 设备）：重点回归——多候选跳过（含首个候选不可见/不可点场景）、信息流广告 CTA 点击→2.5s 返回、国内商店跳转返回、SPLASH 期间耗电/事件频率、桌面确认（回桌面再进同一应用仍进 SPLASH）、API<33 设备配置广播正常生效、软键盘弹出时列表底部不被遮挡、TalkBack 播报 Tab 选中态。
+
+## 0.1.6 变更（2026-12-27：P4 服务拆分——纯函数状态机 GuardEngine）
+
+对应《2026-12-27-QingPing-Android-0.1.4-代码评审报告.md》遗留的 P4（服务拆分 / 状态机抽纯函数）；仅结构重构，不改变既定行为与时序常量。
+
+- **新增 `GuardEngine.kt`（纯 Kotlin，不依赖 Android API）**：持有全部会话状态（`state/resumeState/foregroundPackage/targetPackage/splashSince/splashHandled/clicksInSplash/shakeRecovered/lastLookupAt/lastScanAt/lastPassiveLookupAt/lastPassiveActionAt/watchOrigin/watchStartedAt/pendingHomeConfirm/homeConfirmRetries`）与配置（`Config`：selfPackage/selectedPackages/shakePackages/homePackages/redirectTargets/ignoredPackages）；时间由调用方以 elapsedRealtime 毫秒传入，对外只返回决策：
+  - `onWindowStateChanged` → `Ignore / StartHomeConfirm / EnterIdle / EnterSplash`；`onHomeConfirm` → `Retry / EnterIdle / Keep / EnterSplash`；`onReenterSplash`（IDLE 兜底重进）；`onSplashTimeout`；
+  - `splashCheckDue / markLookupAt / markScanAt / trailingDelayMs / markSplashHandled`（200ms 文本查找与 650ms 全树扫描分别节流及尾部补扫延迟）；
+  - `planPassiveLookup / markPassiveAction`（2s 间隔 + 3s 动作冷却，冷却期内消耗间隔计时）；
+  - `planClick / startWatchIfSuspected / onWatchPoll` → `Stop / Continue / PostStateChanged / PressBack / EnterIdle / EnterSplash`（含 2.5s 超时、回到 SPLASH/PASSIVE 的 12s 边界判定、忽略系统浮层、跳转目标/桌面/已勾选/其他应用分支）；
+  - `onShakePoll` → `Stop / Continue / WaitWatch / PressBack / EnterIdle / EnterSplash`（opt-in、会话 0 点击、未处理、未恢复、12s 窗口；WATCH 期间只保持心跳；top 延迟读取）；
+  - `onConfigUpdated`（取消勾选当前目标时回 IDLE 并清 foreground）、`reset`；
+  - 时序常量统一迁至 `GuardEngine.companion`：`SPLASH_WINDOW_MS / SHAKE_WINDOW_MS / TEXT_LOOKUP_THROTTLE_MS / SCAN_THROTTLE_MS / WATCH_REDIRECT_MS / PASSIVE_LOOKUP_INTERVAL_MS / PASSIVE_ACTION_COOLDOWN_MS / HOME_CONFIRM_DELAY_MS / HOME_CONFIRM_RETRY_MS / MAX_HOME_CONFIRM_RETRIES`。
+- **`AdGuardAccessibilityService.kt` 收敛为 Android 胶水层（1021 → 861 行）**：移除服务内状态字段与迁移分支；`readConfig()` 生成 `GuardEngine.Config`；`syncRuntime()` 将引擎状态映射到 `GuardRuntime.state`；`beginSplashSession()` / `beginIdle()` 统一清理/重排 Handler 定时器（桌面确认、尾部补扫、Watch、摇一摇、SPLASH 超时）；`watchRunnable` / `shakeRunnable` / `homeConfirmRunnable` / `splashTimeoutRunnable` 只执行引擎返回的决策（performGlobalAction、recordAsync、投递下一拍）；节点查找、点击、归因（`handleSplashEvent` / `scanWindow` / `isSuspectedAdClick` 等）逻辑保持不变；保留 WATCH / 摇一摇 / 桌面确认对 `activeWindowPackage()` 的延迟读取时机（`onWatchPoll` / `onShakePoll` 通过 `topProvider` lambda，守卫不满足时不读 `rootInActiveWindow`）。
+- **新增 `GuardEngineTest.kt`（20 个 JVM 单测，无 Robolectric）**：覆盖窗口事件（忽略系统浮层/同包名、桌面延迟确认与瞬态桌面取消、桌面确认重试 2 次后保守 IDLE、确认停在目标/桌面/其他已勾选/其他应用四分支）、配置变更取消勾选、SPLASH 超时、文本查找/全树扫描独立节流与尾部延迟、进入新 SPLASH 重置节流与会话计数、PASSIVE 间隔与动作冷却、点击计数与 WATCH 期间不再归因、WATCH 超时回到 SPLASH/PASSIVE 的 12s 边界、WATCH 的 top 分类（忽略/原应用/自身/null/跳转目标/桌面/其他已勾选/其他）、摇一摇 opt-in 守卫（未开启/非 SPLASH/已点击/已处理/超 12s 不读 top）、摇一摇 top 分类与只返回一次、WATCH 期间仅心跳、IDLE 兜底重进与 PASSIVE 不重进、reset 清理全部状态。
+- **文档同步**：README（版本 0.1.6、状态机位于 `GuardEngine`、测试与常量位置说明）；`docs/ANDROID_PERMISSION_AND_LIMITS.md` 补充 `GuardEngine` 职责边界；`PROJECT_STATUS.md` 本节。
+- **版本**：`versionCode 7` / `versionName 0.1.6`。
+- **验证（2026-12-27，本机离线用缓存 Gradle 8.14.5）**：`:app:testDebugUnitTest` 45/45 通过（AppFilter 9、GuardEngine 20、LogFilters 3、LogKind 2、Pinyin 3、SkipCandidatePolicy 3、SkipRules 5）；`:app:assembleDebug` 成功（908,957 B）、`:app:assembleRelease`（R8 + 资源压缩）成功（63,149 B）。编译告警仅剩既有 `AccessibilityNodeInfo.recycle()` API 33+ 废弃提示；行为与 0.1.5 等价，未新增真机验证（本轮未做真机操作）。

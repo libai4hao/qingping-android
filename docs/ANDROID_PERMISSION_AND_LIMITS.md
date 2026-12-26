@@ -2,7 +2,7 @@
 
 ## 推荐技术路径
 
-第一版采用 AccessibilityService 作为唯一核心能力，以事件驱动为主，并以小状态机组织：
+第一版采用 AccessibilityService 作为唯一核心能力，以事件驱动为主，并以小状态机组织。状态机（`IDLE / SPLASH / PASSIVE / WATCH_REDIRECT` 的迁移、节流计时、桌面确认重试、跳转/摇一摇轮询判定）实现为纯 Kotlin 类 `GuardEngine`（不依赖 Android API，时间由调用方以 `elapsedRealtime` 传入，JVM 单测 `GuardEngineTest` 覆盖）；`AdGuardAccessibilityService` 只负责读取配置与包过滤、无障碍事件入口、节点树扫描/点击/归因，以及按引擎返回的决策调度 Handler 定时器和执行返回/记录等副作用：
 
 1. `TYPE_WINDOW_STATE_CHANGED`：识别进入已勾选应用（进入 SPLASH，约 12 秒窗口）与外部跳转；桌面包名也列入包过滤（只处理其窗口切换事件，不读取桌面内容），用于判断离开目标应用并重置会话。桌面事件延迟 300ms 用 `rootInActiveWindow` 确认（覆盖冷启动瞬态桌面事件）；确认时取不到活动窗口会再重试 150ms×2 次，仍取不到则保守按“已离开”处理，避免下一次进入同一应用被当成同包名窗口变化。
 2. `TYPE_WINDOW_CONTENT_CHANGED`：仅在 SPLASH 窗口内检查跳过控件（先按 200ms 节流做 `findAccessibilityNodeInfosByText("跳过"/"skip")`，未命中/被接受条件拒绝时再按 650ms 节流全树遍历，最多 260 节点/深度 18，含按到期时间的尾部补扫）；两条路径都收集最多 8 个可见候选（排除密码框/可编辑节点），按「显式广告特征 > 右上角位置启发式 > 全树扫描时屏幕有广告标记」排序后逐个尝试。PASSIVE 阶段忽略内容变化事件，只保留约 2 秒一次的低频文本兜底（只认显式广告特征文案）。
