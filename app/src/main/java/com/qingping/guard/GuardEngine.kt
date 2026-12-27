@@ -344,13 +344,15 @@ class GuardEngine {
             clicksInSplash++
             cancelShake = true
         }
-        if (state == State.WATCH_REDIRECT) return ClickPlan(cancelShake, evaluateAttribution = false)
-        return ClickPlan(cancelShake, evaluateAttribution = true)
+        // 只在 SPLASH / PASSIVE 做广告点击归因：IDLE 下没有对应会话，进入 WATCH 后无法回到正确状态
+        val evaluateAttribution = state == State.SPLASH || state == State.PASSIVE
+        return ClickPlan(cancelShake, evaluateAttribution = evaluateAttribution)
     }
 
     /** 归因结果为疑似广告点击时进入 WATCH_REDIRECT；返回 true 表示已进入。 */
     fun startWatchIfSuspected(origin: String, suspected: Boolean, now: Long): Boolean {
         if (!suspected || state == State.WATCH_REDIRECT) return false
+        if (state != State.SPLASH && state != State.PASSIVE) return false
         resumeState = state
         watchOrigin = origin
         watchStartedAt = now

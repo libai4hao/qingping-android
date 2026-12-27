@@ -8,11 +8,11 @@
 - 扫描与点击前校验 `root.packageName`、候选节点 `windowId`。
 - 文案匹配抽到 `SkipRules.kt`（纯 Kotlin），`text`/`contentDescription` 分别整串匹配，覆盖 `跳过5 / 跳过5s / 5s跳过 / 5秒跳过 / 5 | 跳过 / 跳过 > / skip in 5s` 等，修正 `跳过 登录`、`skip skip` 误/漏匹配；新增 JVM 单元测试 `SkipRulesTest`。
 - 无障碍服务重构为状态机（IDLE / SPLASH / PASSIVE / WATCH_REDIRECT）：SPLASH 约 12 秒、按文本查找优先 + 650ms 节流全树回退 + 尾部补扫；PASSIVE 忽略内容变化，仅低频文本兜底；WATCH_REDIRECT 采用 200ms 前台窗口轮询执行返回，浏览器/商店不进静态包过滤列表。
-- 桌面（HOME）包名加入包过滤与 `<queries>`，只处理其窗口切换事件，用于重置开屏会话；每次进入应用最多成功处理一次跳过。
+- 桌面（HOME）包名加入包过滤与 `<queries>`，只处理其窗口切换事件，用于重置开屏会话；每次进入应用最多成功处理一次跳过（限定 SPLASH 会话；PASSIVE 低频兜底按 2 秒间隔 + 3 秒冷却可对后续插屏再次触发，0.1.7 修正口径）。
 - 选中集合与摇一摇配置缓存到服务字段，收到更新广播时刷新，不再每个事件读 SharedPreferences。
 - 新增按应用 opt-in 的“摇一摇自动返回”（默认关闭）。
 - 界面：`ListView + BaseAdapter`，应用列表与统计在后台线程加载并缓存；去掉 `onCreate`/`onResume` 双渲染；处理 Android 15 edge-to-edge WindowInsets；启用弹窗与 README 补充 Android 13+ 侧载“允许受限设置”说明。应用列表带图标、按中文拼音排序（`Collator(Locale.CHINA)`，拉丁标签在后），新增搜索框（应用名/包名即时过滤，带 ✕ 清空）与「全部应用 / 已勾选」两个 Tab（切换 Tab 清空搜索词，含空态提示），过滤/匹配逻辑有单测 `AppFilterTest`。
-- 数据库：`QingPingDb.get()` 单例；`record` 改为同事务 `INSERT OR IGNORE` + `UPDATE ... total = total + 1`（兼容 minSdk 23 的 SQLite 3.8）；游标 `use`；写入走后台单线程；主线程不再做 DB/包查询 IO。
+- 数据库：`QingPingDb.get()` 单例；`record` 改为同事务 `INSERT OR IGNORE` + `UPDATE ... total = total + 1`（兼容 minSdk 23 的 SQLite 3.8）；游标 `use`；写入走后台单线程；应用列表与统计的 DB/包查询已移出主线程（仍有少量主线程 PackageManager 调用：首页版本号读取、服务读取配置时查询桌面/跳转目标）。
 - release 启用 `minifyEnabled` + `shrinkResources`；JUnit 作为 `testImplementation` 依赖；已生成 Gradle Wrapper 8.9（`gradle-wrapper.properties` 中 `networkTimeout` 调到 60s）。
 - 本机（Android SDK 35 + JDK 17）已验证：`SkipRulesTest` 5 个用例全部通过；`:app:assembleDebug` 编译成功；`:app:assembleRelease`（R8 + 资源压缩）编译成功。编译使用本机 Gradle 8.14.5 直接执行（Gradle 8.9 发行包下载超时，未用 Wrapper 实跑）；Debug 构建仅有 `AccessibilityNodeInfo.recycle()` 在 API 33+ 已废弃的告警，为兼容 minSdk 23 保留。
 - **尚未完成真机验证**（本机未连接 Android 设备）。
@@ -121,12 +121,12 @@
   - `planClick / startWatchIfSuspected / onWatchPoll` → `Stop / Continue / PostStateChanged / PressBack / EnterIdle / EnterSplash`（含 2.5s 超时、回到 SPLASH/PASSIVE 的 12s 边界判定、忽略系统浮层、跳转目标/桌面/已勾选/其他应用分支）；
   - `onShakePoll` → `Stop / Continue / WaitWatch / PressBack / EnterIdle / EnterSplash`（opt-in、会话 0 点击、未处理、未恢复、12s 窗口；WATCH 期间只保持心跳；top 延迟读取）；
   - `onConfigUpdated`（取消勾选当前目标时回 IDLE 并清 foreground）、`reset`；
-  - 时序常量统一迁至 `GuardEngine.companion`：`SPLASH_WINDOW_MS / SHAKE_WINDOW_MS / TEXT_LOOKUP_THROTTLE_MS / SCAN_THROTTLE_MS / WATCH_REDIRECT_MS / PASSIVE_LOOKUP_INTERVAL_MS / PASSIVE_ACTION_COOLDOWN_MS / HOME_CONFIRM_DELAY_MS / HOME_CONFIRM_RETRY_MS / MAX_HOME_CONFIRM_RETRIES`。
+  - 状态机时序常量迁至 `GuardEngine.companion`：`SPLASH_WINDOW_MS / SHAKE_WINDOW_MS / TEXT_LOOKUP_THROTTLE_MS / SCAN_THROTTLE_MS / WATCH_REDIRECT_MS / PASSIVE_LOOKUP_INTERVAL_MS / PASSIVE_ACTION_COOLDOWN_MS / HOME_CONFIRM_DELAY_MS / HOME_CONFIRM_RETRY_MS / MAX_HOME_CONFIRM_RETRIES`；WATCH / 摇一摇的 200ms 轮询间隔常量（`WATCH_POLL_MS` / `SHAKE_POLL_MS`）和扫描上限仍留在 `AdGuardAccessibilityService.companion`（0.1.7 澄清）。
 - **`AdGuardAccessibilityService.kt` 收敛为 Android 胶水层（1021 → 861 行）**：移除服务内状态字段与迁移分支；`readConfig()` 生成 `GuardEngine.Config`；`syncRuntime()` 将引擎状态映射到 `GuardRuntime.state`；`beginSplashSession()` / `beginIdle()` 统一清理/重排 Handler 定时器（桌面确认、尾部补扫、Watch、摇一摇、SPLASH 超时）；`watchRunnable` / `shakeRunnable` / `homeConfirmRunnable` / `splashTimeoutRunnable` 只执行引擎返回的决策（performGlobalAction、recordAsync、投递下一拍）；节点查找、点击、归因（`handleSplashEvent` / `scanWindow` / `isSuspectedAdClick` 等）逻辑保持不变；保留 WATCH / 摇一摇 / 桌面确认对 `activeWindowPackage()` 的延迟读取时机（`onWatchPoll` / `onShakePoll` 通过 `topProvider` lambda，守卫不满足时不读 `rootInActiveWindow`）。
 - **新增 `GuardEngineTest.kt`（20 个 JVM 单测，无 Robolectric）**：覆盖窗口事件（忽略系统浮层/同包名、桌面延迟确认与瞬态桌面取消、桌面确认重试 2 次后保守 IDLE、确认停在目标/桌面/其他已勾选/其他应用四分支）、配置变更取消勾选、SPLASH 超时、文本查找/全树扫描独立节流与尾部延迟、进入新 SPLASH 重置节流与会话计数、PASSIVE 间隔与动作冷却、点击计数与 WATCH 期间不再归因、WATCH 超时回到 SPLASH/PASSIVE 的 12s 边界、WATCH 的 top 分类（忽略/原应用/自身/null/跳转目标/桌面/其他已勾选/其他）、摇一摇 opt-in 守卫（未开启/非 SPLASH/已点击/已处理/超 12s 不读 top）、摇一摇 top 分类与只返回一次、WATCH 期间仅心跳、IDLE 兜底重进与 PASSIVE 不重进、reset 清理全部状态。
 - **文档同步**：README（版本 0.1.6、状态机位于 `GuardEngine`、测试与常量位置说明）；`docs/ANDROID_PERMISSION_AND_LIMITS.md` 补充 `GuardEngine` 职责边界；`PROJECT_STATUS.md` 本节。
 - **版本**：`versionCode 7` / `versionName 0.1.6`。
-- **验证（2026-12-27，本机离线用缓存 Gradle 8.14.5）**：`:app:testDebugUnitTest` 45/45 通过（AppFilter 9、GuardEngine 20、LogFilters 3、LogKind 2、Pinyin 3、SkipCandidatePolicy 3、SkipRules 5）；`:app:assembleDebug` 成功（908,957 B）、`:app:assembleRelease`（R8 + 资源压缩）成功（63,149 B）。编译告警仅剩既有 `AccessibilityNodeInfo.recycle()` API 33+ 废弃提示；行为与 0.1.5 等价，未新增真机验证（本轮未做真机操作）。
+- **验证（2026-12-27，本机离线用缓存 Gradle 8.14.5）**：`:app:testDebugUnitTest` 45/45 通过（AppFilter 9、GuardEngine 20、LogFilters 3、LogKind 2、Pinyin 3、SkipCandidatePolicy 3、SkipRules 5）；`:app:assembleDebug` 成功（908,957 B）、`:app:assembleRelease`（R8 + 资源压缩）成功（63,149 B）。编译告警仅剩既有 `AccessibilityNodeInfo.recycle()` API 33+ 废弃提示；行为与 0.1.5 等价；该次提交时未做真机验证，后续已补 0.1.6 真机验收（见下节）。
 
 ## 0.1.6 真机验收（2026-12-27，设备 `3d3426d2`）
 
@@ -146,7 +146,7 @@
 | B4 12s 超时转 PASSIVE | 通过 | 15:08:02 进入 SPLASH 后，15:08:14 超时；之后上滑信息流无任何 `splash: textLookup` 日志（`B2-B4-passive.txt`、`B4-passive-feed.png`）；切到清屏首页状态卡显示「当前待命中」（`C-home-passive-stats.png`） |
 | B5 点击归因→WATCH→返回 | 条件未触发（未验证） | 信息流点击自然广告位（中国移动横幅）被知乎应用内 `ShortContainerHostActivity` 打开，未产生 `TYPE_VIEW_CLICKED` 归因日志，未进入 WATCH；本轮未遇到能触发浏览器/应用商店跳转的疑似广告点击，未人为注入点击。该路径由 `GuardEngineTest`（WATCH 分支/超时/12s 边界）与 0.1.5 旧版本历史记录（浏览器跳转返回 1 次）覆盖，但 0.1.6 真机未新增实证 |
 | B6 摇一摇返回 | 通过 | 首页「⋯」开启知乎摇一摇（prefs 确认 `shake_packages={com.zhihu.android}`）→ 进入知乎开屏 12s 内无点击（`textLookup=[]` 无 clicked）→ `am start` 切到系统设置 → 15:11:33.974 日志 `shake: top != com.zhihu.android during SPLASH, press BACK`，`topResumedActivity` 回到知乎；统计页变为「累计拦截 13 次 · 摇一摇返回 1」「最近 24 小时日志：4 条」，知乎行「摇一摇 1」（`B6-stats-after-shake.png`）；随后在「⋯」关闭摇一摇，prefs 恢复 `shake_packages` 空 |
-| B7 配置广播与包过滤 | 通过 | 首页取消勾选知乎：prefs `target_packages` 变空、首页显示「监控 0 个应用」、已勾选(0) 空态（`B7-unchecked.png`）；此时启动知乎无任何 `QingPing` 日志（服务不再处理）；重新勾选后 prefs 恢复 `com.zhihu.android`，启动知乎重新出现 `re-enter SPLASH` 与文本查找（`B7-after-recheck.txt`）。附注：取消勾选瞬间首页状态卡仍显示上一帧「当前待命中」，重新回到首页后为「空闲」——状态卡仅在 `onResume` 刷新，属 0.1.5 既有 UI 刷新时机行为，非状态机错误（运行态已回 IDLE，随后重新勾选进入知乎走 IDLE→SPLASH 兜底路径可证） |
+| B7 配置广播与包过滤 | 通过 | 首页取消勾选知乎：prefs `target_packages` 变空、首页显示「监控 0 个应用」、已勾选(0) 空态（`B7-unchecked.png`）；此时启动知乎无任何 `QingPing` 日志（服务不再处理）；重新勾选后 prefs 恢复 `com.zhihu.android`，启动知乎重新出现 `re-enter SPLASH` 与文本查找（`B7-after-recheck.txt`）。附注：取消勾选瞬间首页状态卡仍显示上一帧「当前待命中」，重新回到首页后为「空闲」——状态卡只在 onResume / 本地勾选等操作时读取 `GuardRuntime` 快照，服务异步处理广播回 IDLE 后不会主动推送首页刷新；属 UI 刷新时机行为，非状态机错误（运行态已回 IDLE，随后重新勾选进入知乎走 IDLE→SPLASH 兜底路径可证） |
 | B8 升级后重连防御 | 通过 | 覆盖安装后系统未解绑服务，首次进入知乎从 IDLE 正常进入 SPLASH，无旧状态/定时器残留日志 |
 | C1 统计/日志文案与清空确认 | 通过 | 统计页显示「最近 24 小时日志：3 条」，与日志页 3 条记录（15:08:02 / 15:05:46 / 03:07:37）一致；「清空统计」弹窗文案含「页面上的『最近24小时日志』取自日志表，不随统计清空变化」，「清空」弹窗文案含「统计页的『最近24小时日志』取自日志表，会随之归零」；两次均点「取消」，数据保持 12 次/3 条不变（`C1-stats.png`、`C1-clear-stats-dialog.png`、`C1-stats-after-cancel.png`、`C1-logs.png`、`C1-clear-logs-dialog.png`） |
 | C2 首页搜索/Tab/键盘 | 通过 | 搜索输入 `zhihu` 仅显示知乎（勾选态）；清空后切「已勾选(1)」仅显示知乎；输入法候选条弹出时底部「刷新应用列表」「清屏 v0.1.6」仍可见（当前 ColorOS 输入法为候选条形态，未出现整块键盘遮挡；`C2-search-keyboard.png`、`C2-checked-tab.png`） |
@@ -161,4 +161,20 @@
 
 1. **B5 广告点击归因→WATCH→返回** 与 **C5 多候选跳过/归因扩圈/market 跳转** 本轮真机未自然触发，仅由 JVM 单测覆盖；建议后续遇到知乎开屏/信息流明确带「广告」标记的 CTA 时补记一次真机日志。
 2. 测试过程中 `uiautomator dump` 会以 `com.android.shell` 窗口短暂切前台，被服务按「切到其他未监控应用」处理并回 IDLE，随后回到知乎会触发一次 `re-enter SPLASH`；这是测试工具干扰而非应用缺陷，后续真机自动验收避免依赖 uiautomator 采集界面文字。
-3. 取消勾选当前监控应用时，首页状态卡文案在离开/重进首页前可能短暂停留在上一帧（例如「当前待命中」），运行态实际已回 IDLE；可作为后续小优化（勾选/取消勾选后主动刷新状态卡）记录。
+3. 取消勾选当前监控应用时，首页状态卡文案在离开/重进首页前可能短暂停留在上一帧（例如「当前待命中」），运行态实际已回 IDLE；原因是状态卡只在 onResume / 本地操作时读取快照，服务异步处理广播后不会主动刷新首页；可作为后续小优化（服务回 IDLE 后主动通知首页刷新状态卡）。
+
+## 0.1.7 变更（2026-12-27：代码与文档一致性检验问题处理）
+
+对应 0.1.6 代码与文档一致性检验发现的 5 项实质不一致与若干口径精度项；无新功能。
+
+- **代码**：
+  1. `GuardEngine.planClick` 仅在 `SPLASH` / `PASSIVE` 返回 `evaluateAttribution = true`，`startWatchIfSuspected` 增加状态守卫（仅 `SPLASH` / `PASSIVE` 可进入 `WATCH_REDIRECT`）；修复 `IDLE` 下点击已勾选应用会误进 WATCH、超时后落入 `targetPackage = null` 的 PASSIVE 的边界。`GuardEngineTest` 新增 `idleClickIsNotAttributedAndNeverStartsWatch`（IDLE 点击不归因/不进入 WATCH；PASSIVE 仍可进入 WATCH 并回到 PASSIVE）。
+  2. `AdGuardAccessibilityService.scanWindow` 对 `isEditable` 节点不再参与跳过标签（`text` / `contentDescription`）匹配，与 `matchedSkipLabel` 及文档“排除密码框/可编辑节点”对齐。
+  3. `MainActivity` 启用无障碍服务弹窗文案“跳过/关闭”改为“跳过”，与实现一致（仅点击 `SkipRules.isSkipLabel`；关闭/close/× 等 `isCloseLabel` 只用于点击归因排除）。
+- **文档**：
+  - `README.md`：版本号 0.1.7；补充 IDLE 兜底重进 SPLASH；修正“每次进入最多成功点击一次”为 SPLASH 会话内一次 + PASSIVE 兜底受 2 秒间隔 / 3 秒冷却限制可对后续插屏再次触发；修正写入线程表述；明确拦截日志（SQLite）不保存页面文字、debug 构建 logcat 调试日志可能输出控件文案而 release 不输出；修正常量位置（`WATCH_POLL_MS` / `SHAKE_POLL_MS` 与扫描上限仍在 `AdGuardAccessibilityService.companion`）；补充“未启用时两步引导”的适用条件。
+  - `docs/ANDROID_PERMISSION_AND_LIMITS.md`：`ACTION_CLICK` 只点击“跳过”控件（关闭类仅用于归因排除）；`TYPE_VIEW_CLICKED` 仅 SPLASH / PASSIVE 归因；补充 IDLE 兜底重进与 `TYPE_WINDOW_STATE_CHANGED` 也可触发 SPLASH 检查；跳转目标补安装器包名说明。
+  - `PROJECT_STATUS.md`：修正 0.1.0 / 0.1.6 历史口径与 B7 状态卡刷新描述；补充 0.1.6 变更节与验收节的时序说明。
+- **版本**：`versionCode 8` / `versionName 0.1.7`。
+- **验证（2026-12-27，本机离线用缓存 Gradle 8.14.5）**：`:app:testDebugUnitTest` 46/46 通过（AppFilter 9、GuardEngine 21、LogFilters 3、LogKind 2、Pinyin 3、SkipCandidatePolicy 3、SkipRules 5）；`:app:assembleDebug` 成功（908,979 B）、`:app:assembleRelease`（R8 + 资源压缩 + lintVitalRelease）成功（63,177 B）。
+- **尚未完成真机验证**（本轮未连接/操作真机设备）；0.1.7 仅调整状态守卫、扫描可编辑节点过滤与界面文案。

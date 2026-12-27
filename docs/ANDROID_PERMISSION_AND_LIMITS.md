@@ -4,11 +4,11 @@
 
 第一版采用 AccessibilityService 作为唯一核心能力，以事件驱动为主，并以小状态机组织。状态机（`IDLE / SPLASH / PASSIVE / WATCH_REDIRECT` 的迁移、节流计时、桌面确认重试、跳转/摇一摇轮询判定）实现为纯 Kotlin 类 `GuardEngine`（不依赖 Android API，时间由调用方以 `elapsedRealtime` 传入，JVM 单测 `GuardEngineTest` 覆盖）；`AdGuardAccessibilityService` 只负责读取配置与包过滤、无障碍事件入口、节点树扫描/点击/归因，以及按引擎返回的决策调度 Handler 定时器和执行返回/记录等副作用：
 
-1. `TYPE_WINDOW_STATE_CHANGED`：识别进入已勾选应用（进入 SPLASH，约 12 秒窗口）与外部跳转；桌面包名也列入包过滤（只处理其窗口切换事件，不读取桌面内容），用于判断离开目标应用并重置会话。桌面事件延迟 300ms 用 `rootInActiveWindow` 确认（覆盖冷启动瞬态桌面事件）；确认时取不到活动窗口会再重试 150ms×2 次，仍取不到则保守按“已离开”处理，避免下一次进入同一应用被当成同包名窗口变化。
-2. `TYPE_WINDOW_CONTENT_CHANGED`：仅在 SPLASH 窗口内检查跳过控件（先按 200ms 节流做 `findAccessibilityNodeInfosByText("跳过"/"skip")`，未命中/被接受条件拒绝时再按 650ms 节流全树遍历，最多 260 节点/深度 18，含按到期时间的尾部补扫）；两条路径都收集最多 8 个可见候选（排除密码框/可编辑节点），按「显式广告特征 > 右上角位置启发式 > 全树扫描时屏幕有广告标记」排序后逐个尝试。PASSIVE 阶段忽略内容变化事件，只保留约 2 秒一次的低频文本兜底（只认显式广告特征文案）。
-3. `TYPE_VIEW_CLICKED`：在勾选应用中识别疑似广告点击。沿被点节点向上最多 2 层祖先检查并显式排除跳过/关闭类按钮；广告标记在被点节点自身子树与面积不超过半屏的祖先的限面子树（每棵 ≤30 节点、深度 ≤6）里查找；不使用“整屏出现广告二字 + 任一可点控件被点”的宽泛判定。
-4. `AccessibilityNodeInfo.ACTION_CLICK`：点击可访问的“跳过/关闭”控件；最多向上 2 层祖先，拒绝面积超过窗口 25% 的祖先容器，点击前校验 `root.packageName`、`windowId` 与 `isVisibleToUser`。
-5. `GLOBAL_ACTION_BACK`：判定广告点击后进入 WATCH_REDIRECT（约 2.5 秒），每 200ms 轮询一次前台窗口包名（不改 `packageNames`，避免漏事件）；命中浏览器/应用商店候选包名时执行一次返回，随后回到 PASSIVE 或（仍在开屏窗口内）SPLASH。跳转目标 = 能处理 `https` VIEW 的浏览器 + 能处理 `market://` 的商店（`<queries>` 声明 https 与 market 两个 BROWSABLE intent）+ 常见国内浏览器/商店包名硬编码兜底。
+1. `TYPE_WINDOW_STATE_CHANGED`：识别进入已勾选应用（进入 SPLASH，约 12 秒窗口）与外部跳转；桌面包名也列入包过滤（只处理其窗口切换事件，不读取桌面内容），用于判断离开目标应用并重置会话。桌面事件延迟 300ms 用 `rootInActiveWindow` 确认（覆盖冷启动瞬态桌面事件）；确认时取不到活动窗口会再重试 150ms×2 次，仍取不到则保守按“已离开”处理，避免下一次进入同一应用被当成同包名窗口变化。另有 IDLE 兜底：`onAccessibilityEvent` 在 IDLE 下收到已勾选应用的窗口/内容事件且活动窗口确为该应用时，调用 `GuardEngine.onReenterSplash` 重新进入 SPLASH，覆盖冷启动时桌面事件把会话误置 IDLE 的情况。
+2. `TYPE_WINDOW_CONTENT_CHANGED`（以及目标应用自身的 `TYPE_WINDOW_STATE_CHANGED`）：仅在 SPLASH 窗口内检查跳过控件（先按 200ms 节流做 `findAccessibilityNodeInfosByText("跳过"/"skip")`，未命中/被接受条件拒绝时再按 650ms 节流全树遍历，最多 260 节点/深度 18，含按到期时间的尾部补扫）；两条路径都收集最多 8 个可见候选（排除密码框/可编辑节点），按「显式广告特征 > 右上角位置启发式 > 全树扫描时屏幕有广告标记」排序后逐个尝试。PASSIVE 阶段忽略内容变化事件，只保留约 2 秒一次的低频文本兜底（只认显式广告特征文案）。
+3. `TYPE_VIEW_CLICKED`：在勾选应用中识别疑似广告点击（仅在 SPLASH / PASSIVE 状态做归因，IDLE 与 WATCH_REDIRECT 不归因）。沿被点节点向上最多 2 层祖先检查并显式排除跳过/关闭类按钮；广告标记在被点节点自身子树与面积不超过半屏的祖先的限面子树（每棵 ≤30 节点、深度 ≤6）里查找；不使用“整屏出现广告二字 + 任一可点控件被点”的宽泛判定。
+4. `AccessibilityNodeInfo.ACTION_CLICK`：点击可访问的“跳过”控件（`SkipRules.isSkipLabel`；关闭/close/× 等 `isCloseLabel` 仅用于点击归因排除，不会作为点击目标）；最多向上 2 层祖先，拒绝面积超过窗口 25% 的祖先容器，点击前校验 `root.packageName`、`windowId` 与 `isVisibleToUser`。
+5. `GLOBAL_ACTION_BACK`：判定广告点击后从 SPLASH / PASSIVE 进入 WATCH_REDIRECT（约 2.5 秒），每 200ms 轮询一次前台窗口包名（不改 `packageNames`，避免漏事件）；命中浏览器/应用商店候选包名时执行一次返回，随后回到 PASSIVE 或（仍在开屏窗口内）SPLASH。跳转目标 = 能处理 `https` VIEW 的浏览器 + 能处理 `market://` 的商店（`<queries>` 声明 https 与 market 两个 BROWSABLE intent）+ 常见国内浏览器/商店/安装器包名硬编码兜底。
 
 包过滤只包含「已勾选应用 + HOME 桌面 + 自身包名占位」；浏览器/应用商店候选包名不进入静态过滤列表（浏览器包名通过 https intent、商店包名通过 market:// intent 查询并合并常见包名清单）。一个应用都没勾选时过滤器只含自身包名，而不是空数组（空数组等于监听所有应用）。
 

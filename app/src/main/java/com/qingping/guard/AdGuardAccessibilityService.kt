@@ -543,7 +543,7 @@ class AdGuardAccessibilityService : AccessibilityService() {
                     if (!node.isPassword) {
                         val text = if (!node.isEditable) node.text?.toString() else null
                         val desc = node.contentDescription?.toString()
-                        if (candidates.size < MAX_SKIP_CANDIDATES && node.isVisibleToUser) {
+                        if (candidates.size < MAX_SKIP_CANDIDATES && node.isVisibleToUser && !node.isEditable) {
                             val label = when {
                                 text != null && SkipRules.isSkipLabel(text) -> text.trim()
                                 desc != null && SkipRules.isSkipLabel(desc) -> desc.trim()

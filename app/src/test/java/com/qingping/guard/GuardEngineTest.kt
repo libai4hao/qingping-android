@@ -293,6 +293,29 @@ class GuardEngineTest {
     }
 
     @Test
+    fun idleClickIsNotAttributedAndNeverStartsWatch() {
+        val e = engine()
+        assertEquals(GuardEngine.State.IDLE, e.state)
+        // IDLE 下已勾选应用的点击不做广告归因、不计入开屏点击、不进入 WATCH
+        assertEquals(GuardEngine.ClickPlan(cancelShake = false, evaluateAttribution = false), e.planClick(APP))
+        assertEquals(0, e.clicksInSplash)
+        assertFalse(e.startWatchIfSuspected(APP, suspected = true, now = 1_100L))
+        assertEquals(GuardEngine.State.IDLE, e.state)
+        assertNull(e.watchOrigin)
+
+        // PASSIVE 下仍可进入 WATCH；超时后回到 PASSIVE
+        e.enterSplash(APP, 1_000L)
+        assertTrue(e.onSplashTimeout())
+        assertEquals(GuardEngine.ClickPlan(cancelShake = false, evaluateAttribution = true), e.planClick(APP))
+        assertTrue(e.startWatchIfSuspected(APP, suspected = true, now = 20_000L))
+        assertEquals(GuardEngine.State.WATCH_REDIRECT, e.state)
+        assertEquals(GuardEngine.State.PASSIVE, e.resumeState)
+        assertEquals(GuardEngine.WatchDecision.PostStateChanged, e.onWatchPoll(20_000L + GuardEngine.WATCH_REDIRECT_MS) { null })
+        assertEquals(GuardEngine.State.PASSIVE, e.state)
+        assertEquals(APP, e.targetPackage)
+    }
+
+    @Test
     fun watchTimeoutReturnsToSplashWithinWindowOrPassiveAfter() {
         // 仍在 12s 开屏窗口内 → 回到 SPLASH
         engine().let { e ->
