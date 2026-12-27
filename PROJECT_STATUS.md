@@ -127,3 +127,38 @@
 - **文档同步**：README（版本 0.1.6、状态机位于 `GuardEngine`、测试与常量位置说明）；`docs/ANDROID_PERMISSION_AND_LIMITS.md` 补充 `GuardEngine` 职责边界；`PROJECT_STATUS.md` 本节。
 - **版本**：`versionCode 7` / `versionName 0.1.6`。
 - **验证（2026-12-27，本机离线用缓存 Gradle 8.14.5）**：`:app:testDebugUnitTest` 45/45 通过（AppFilter 9、GuardEngine 20、LogFilters 3、LogKind 2、Pinyin 3、SkipCandidatePolicy 3、SkipRules 5）；`:app:assembleDebug` 成功（908,957 B）、`:app:assembleRelease`（R8 + 资源压缩）成功（63,149 B）。编译告警仅剩既有 `AccessibilityNodeInfo.recycle()` API 33+ 废弃提示；行为与 0.1.5 等价，未新增真机验证（本轮未做真机操作）。
+
+## 0.1.6 真机验收（2026-12-27，设备 `3d3426d2`）
+
+方案：《2026-12-27-清屏-0.1.6-真机验收方案.md》；取证目录：`D:\Project\doc\vibe-coding-review\QingPing\evidence-0.1.6`（截图 + logcat 摘录）。设备：一加 PKG110，Android 17 / ColorOS `PKG110_17.0.0.105(CN01)`；从已安装的 0.1.4 覆盖安装 debug APK（0.1.6 / versionCode 7，`feb06cb` 构建），未卸载、未清数据。
+
+### 结果汇总
+
+| 项 | 结果 | 证据 / 说明 |
+|---|---|---|
+| A1 覆盖安装 | 通过 | `adb install -r` 返回 `Success`；`dumpsys package` 显示 `versionName=0.1.6`、`versionCode=7` |
+| A2 升级后配置与无障碍 | 通过 | prefs 保持 `target_packages={com.zhihu.android}`、`shake_packages` 空；无障碍开关保持 1 且服务已绑定；服务进程 28414 存活 |
+| A3 启动首页 | 通过 | 首页正常加载 119 个应用，状态卡「服务已启用 · 监控 1 个应用」；截图 `A3-home.png` |
+| A4 版本号 | 通过 | 首页底部显示「清屏 v0.1.6」 |
+| B1 冷启动进入 SPLASH 与跳过 | 通过 | 冷启动知乎：`re-enter SPLASH for com.zhihu.android after transient home event` → `splash: textLookup=[]`（约 200ms 间隔）→ `textLookup=[跳过3]` → `candidate=跳过3 ... accepted=true` → `clicked 跳过3`（15:08:02，进入约 0.34s）；另一次冷启动 `跳过5`（15:05:46）同样只点击一次；期间日志出现 `confirm home: top=com.zhihu.android, keep state=SPLASH`（瞬态桌面确认保持 SPLASH）。截图 `B1-splash-*.png`、日志 `B1-logcat.txt` / `B1b-launch.txt` |
+| B2 同应用内窗口切换不重置 | 通过 | 12s 超时转 PASSIVE 后，点知乎底部「看山」再回「首页」：日志仅 1 条 `click pkg=com.zhihu.android state=PASSIVE suspected=false`，无新的 SPLASH/扫描日志（`B2-B4-passive.txt`、`B2-kanshan-clean.png`） |
+| B3 回桌面确认与重新进入 | 通过 | 两次按 Home 均出现 `confirm home: top=com.android.launcher -> IDLE`（`B3-home.txt` 15:07:57、`B3b-home.txt` 15:08:34）；热启动重进知乎出现 `re-enter SPLASH` 与新一轮 200ms 文本查找（`B3c-reopen.txt`） |
+| B4 12s 超时转 PASSIVE | 通过 | 15:08:02 进入 SPLASH 后，15:08:14 超时；之后上滑信息流无任何 `splash: textLookup` 日志（`B2-B4-passive.txt`、`B4-passive-feed.png`）；切到清屏首页状态卡显示「当前待命中」（`C-home-passive-stats.png`） |
+| B5 点击归因→WATCH→返回 | 条件未触发（未验证） | 信息流点击自然广告位（中国移动横幅）被知乎应用内 `ShortContainerHostActivity` 打开，未产生 `TYPE_VIEW_CLICKED` 归因日志，未进入 WATCH；本轮未遇到能触发浏览器/应用商店跳转的疑似广告点击，未人为注入点击。该路径由 `GuardEngineTest`（WATCH 分支/超时/12s 边界）与 0.1.5 旧版本历史记录（浏览器跳转返回 1 次）覆盖，但 0.1.6 真机未新增实证 |
+| B6 摇一摇返回 | 通过 | 首页「⋯」开启知乎摇一摇（prefs 确认 `shake_packages={com.zhihu.android}`）→ 进入知乎开屏 12s 内无点击（`textLookup=[]` 无 clicked）→ `am start` 切到系统设置 → 15:11:33.974 日志 `shake: top != com.zhihu.android during SPLASH, press BACK`，`topResumedActivity` 回到知乎；统计页变为「累计拦截 13 次 · 摇一摇返回 1」「最近 24 小时日志：4 条」，知乎行「摇一摇 1」（`B6-stats-after-shake.png`）；随后在「⋯」关闭摇一摇，prefs 恢复 `shake_packages` 空 |
+| B7 配置广播与包过滤 | 通过 | 首页取消勾选知乎：prefs `target_packages` 变空、首页显示「监控 0 个应用」、已勾选(0) 空态（`B7-unchecked.png`）；此时启动知乎无任何 `QingPing` 日志（服务不再处理）；重新勾选后 prefs 恢复 `com.zhihu.android`，启动知乎重新出现 `re-enter SPLASH` 与文本查找（`B7-after-recheck.txt`）。附注：取消勾选瞬间首页状态卡仍显示上一帧「当前待命中」，重新回到首页后为「空闲」——状态卡仅在 `onResume` 刷新，属 0.1.5 既有 UI 刷新时机行为，非状态机错误（运行态已回 IDLE，随后重新勾选进入知乎走 IDLE→SPLASH 兜底路径可证） |
+| B8 升级后重连防御 | 通过 | 覆盖安装后系统未解绑服务，首次进入知乎从 IDLE 正常进入 SPLASH，无旧状态/定时器残留日志 |
+| C1 统计/日志文案与清空确认 | 通过 | 统计页显示「最近 24 小时日志：3 条」，与日志页 3 条记录（15:08:02 / 15:05:46 / 03:07:37）一致；「清空统计」弹窗文案含「页面上的『最近24小时日志』取自日志表，不随统计清空变化」，「清空」弹窗文案含「统计页的『最近24小时日志』取自日志表，会随之归零」；两次均点「取消」，数据保持 12 次/3 条不变（`C1-stats.png`、`C1-clear-stats-dialog.png`、`C1-stats-after-cancel.png`、`C1-logs.png`、`C1-clear-logs-dialog.png`） |
+| C2 首页搜索/Tab/键盘 | 通过 | 搜索输入 `zhihu` 仅显示知乎（勾选态）；清空后切「已勾选(1)」仅显示知乎；输入法候选条弹出时底部「刷新应用列表」「清屏 v0.1.6」仍可见（当前 ColorOS 输入法为候选条形态，未出现整块键盘遮挡；`C2-search-keyboard.png`、`C2-checked-tab.png`） |
+| C3 日志筛选 chip | 通过 | 点击「跳转返回」chip 显示「『跳转返回』下暂无记录。」空态，切回「全部」恢复 3 条；chip 触控正常（`C3-log-filter-redirect-empty.png`） |
+| C4 统计/日志入口与返回 | 通过 | 首页「统计」「日志」可进入并在两页间通过「返回」正常回首页；无崩溃 |
+| C5 多候选/归因扩圈/market 跳转 | 条件未触发（未验证） | 本轮自然场景未出现多候选/信息流疑似广告 CTA 跳转；未人为构造，由相关 JVM 单测覆盖 |
+| D1 稳定性 | 通过 | 全程 `AndroidRuntime:E` 无记录，无 FATAL EXCEPTION / ANR；清屏进程 28414 存活且 `AdGuardAccessibilityService` ConnectionRecord 正常 |
+| D2 无障碍与恢复 | 通过 | 结束时无障碍开关=1、服务仍绑定；prefs 恢复为 `target_packages={com.zhihu.android}`、`shake_packages` 空；手机已回桌面（launcher 前台）；删除 `/data/local/tmp/ui.xml` 临时文件 |
+| D3 最终状态截图 | 通过 | `D-final-home.png`：服务已启用 · 监控 1 个应用 · 最近 15:11 知乎 · 摇一摇返回 · 当前空闲 · 清屏 v0.1.6 |
+
+### 未验证 / 观察项
+
+1. **B5 广告点击归因→WATCH→返回** 与 **C5 多候选跳过/归因扩圈/market 跳转** 本轮真机未自然触发，仅由 JVM 单测覆盖；建议后续遇到知乎开屏/信息流明确带「广告」标记的 CTA 时补记一次真机日志。
+2. 测试过程中 `uiautomator dump` 会以 `com.android.shell` 窗口短暂切前台，被服务按「切到其他未监控应用」处理并回 IDLE，随后回到知乎会触发一次 `re-enter SPLASH`；这是测试工具干扰而非应用缺陷，后续真机自动验收避免依赖 uiautomator 采集界面文字。
+3. 取消勾选当前监控应用时，首页状态卡文案在离开/重进首页前可能短暂停留在上一帧（例如「当前待命中」），运行态实际已回 IDLE；可作为后续小优化（勾选/取消勾选后主动刷新状态卡）记录。
