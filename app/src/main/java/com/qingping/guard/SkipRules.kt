@@ -20,8 +20,13 @@ object SkipRules {
         RegexOption.IGNORE_CASE
     )
 
+    /**
+     * 强广告特征：跳过文案本身必须含“广告 / Skip ad(s)”字样。
+     * 带数字/“秒”的倒计时文案（例如视频/播客的“跳过15秒”“Skip 10s”“skip in 5s”）不算强广告特征：
+     * 它们可能只是快进/快退类播放器控件，不能作为 PASSIVE 直接点击或 SPLASH 无条件接受的依据。
+     */
     private val EXPLICIT_AD_SKIP_REGEX = Regex(
-        """跳过(?:开屏)?广告|skip\s*ads?|skip in \d{1,2}s?""",
+        """跳过(?:开屏)?广告|skip\s*ads?""",
         RegexOption.IGNORE_CASE
     )
 
@@ -34,12 +39,18 @@ object SkipRules {
         return s.isNotEmpty() && SKIP_REGEX.matches(s)
     }
 
-    /** 跳过文案本身带强广告特征：含“广告/Skip ad/skip in N”、含倒计时数字或“秒” */
+    /** 跳过文案本身带强广告特征：只认“跳过广告 / 跳过开屏广告 / Skip ad(s)”。 */
     fun isExplicitAdSkip(value: CharSequence?): Boolean {
         val s = value?.toString()?.trim() ?: return false
         if (s.isEmpty() || !SKIP_REGEX.matches(s)) return false
-        return EXPLICIT_AD_SKIP_REGEX.containsMatchIn(s) || s.any { it.isDigit() } || s.contains("秒")
+        return EXPLICIT_AD_SKIP_REGEX.containsMatchIn(s)
     }
+
+    /**
+     * PASSIVE 阶段可安全点击的跳过文案：必须是跳过类文案且带“广告 / Skip ad(s)”字样。
+     * 带倒计时数字或“秒”的普通“跳过 N 秒 / Skip Ns / skip in Ns”不在此列，避免误点播放器快进/快退按钮。
+     */
+    fun isPassiveSafe(value: CharSequence?): Boolean = isExplicitAdSkip(value)
 
     /** 整串匹配关闭类文案：关闭 / 关闭广告 / 关闭 5 / close / close ad / dismiss / × / ✕ / ✖ */
     fun isCloseLabel(value: CharSequence?): Boolean {

@@ -30,8 +30,8 @@ class PinyinTest {
     @Test
     fun filterAppsUsesAppPinyinFields() {
         val apps = listOf(
-            LaunchableApp("com.zhihu.android", "知乎", null, "zhihu", "zh"),
-            LaunchableApp("com.baidu.tieba", "百度贴吧", null, "baidutieba", "bdtb")
+            LaunchableApp("com.zhihu.android", "知乎", pinyinFull = "zhihu", pinyinInitials = "zh"),
+            LaunchableApp("com.baidu.tieba", "百度贴吧", pinyinFull = "baidutieba", pinyinInitials = "bdtb")
         )
         assertEquals(listOf("com.zhihu.android"), filterApps(apps, "zh", onlySelected = false, selected = emptySet()).map { it.packageName })
         assertEquals(listOf("com.baidu.tieba"), filterApps(apps, "tb", onlySelected = false, selected = emptySet()).map { it.packageName })

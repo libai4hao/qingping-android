@@ -35,10 +35,10 @@ class AppFilterTest {
     }
 
     private val apps = listOf(
-        LaunchableApp("com.zhihu.android", "知乎", null),
-        LaunchableApp("com.baidu.tieba", "百度贴吧", null),
-        LaunchableApp("com.baidu.netdisk", "百度网盘", null),
-        LaunchableApp("com.tencent.tim", "TIM", null)
+        LaunchableApp("com.zhihu.android", "知乎"),
+        LaunchableApp("com.baidu.tieba", "百度贴吧"),
+        LaunchableApp("com.baidu.netdisk", "百度网盘"),
+        LaunchableApp("com.tencent.tim", "TIM")
     )
 
     @Test

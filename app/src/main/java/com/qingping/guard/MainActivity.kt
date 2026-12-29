@@ -7,12 +7,13 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.LruCache
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -33,14 +34,15 @@ import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import java.text.Collator
+import java.util.Collections
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 internal data class LaunchableApp(
     val packageName: String,
     val label: String,
-    val icon: Drawable?,
     val pinyinFull: String = "",
     val pinyinInitials: String = ""
 )
@@ -102,6 +104,9 @@ class MainActivity : Activity() {
     private val horizontalPadding by lazy(LazyThreadSafetyMode.NONE) { qpDp(18) }
     private val db by lazy { QingPingDb.get(applicationContext) }
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    /** 应用图标 LruCache（最多 128 个）：列表先出名称/拼音，可见行再异步取图标并回填 */
+    private val iconCache = LruCache<String, Drawable>(128)
+    private val iconLoading: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
     private var cachedApps: List<LaunchableApp>? = null
     private var appsLoading = false
@@ -130,6 +135,8 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshUi()
+        // 用户可能已更换默认桌面/输入法：回首页时让无障碍服务重读配置与桌面包，避免回桌面事件识别不到
+        requestServiceConfigRefresh()
     }
 
     override fun onDestroy() {
@@ -509,7 +516,7 @@ class MainActivity : Activity() {
         ioExecutor.execute {
             val apps = try { queryLaunchableApps(pm, selfPkg) } catch (_: Exception) { emptyList() }
             if (isDebuggable()) {
-                Log.d("QingPing", "loadApps: ${apps.size} apps with icons in ${SystemClock.elapsedRealtime() - t0}ms")
+                Log.d("QingPing", "loadApps: ${apps.size} apps (names only) in ${SystemClock.elapsedRealtime() - t0}ms")
             }
             runOnUiThread {
                 appsLoading = false
@@ -533,20 +540,40 @@ class MainActivity : Activity() {
             pm.queryIntentActivities(intent, 0)
         }
         val collator = Collator.getInstance(Locale.CHINA)
-        // 先按包名去重（一个包可能有多个入口 Activity），再加载标签、拼音键和图标，避免重复取图标
+        // 先按包名去重（一个包可能有多个入口 Activity），只取标签与拼音键；图标由可见行异步加载并缓存，
+        // 避免 119 个应用逐个取图标把首屏拖到约 2 秒。
         val byPackage = LinkedHashMap<String, LaunchableApp>()
         for (resolve in matches) {
             val info = resolve.activityInfo?.applicationInfo ?: continue
             val pkg = info.packageName
             if (pkg == selfPkg || byPackage.containsKey(pkg)) continue
             val label = try { pm.getApplicationLabel(info).toString() } catch (_: Exception) { pkg }
-            // 图标在后台线程一次性加载进缓存（Drawable 由系统按资源缓存，同类图标共享 ConstantState）
-            val icon = try { pm.getApplicationIcon(info) } catch (_: Exception) { null }
             val (pyFull, pyInitials) = devicePinyinKeys(label)
-            byPackage[pkg] = LaunchableApp(pkg, label, icon, pyFull, pyInitials)
+            byPackage[pkg] = LaunchableApp(pkg, label, pyFull, pyInitials)
         }
         // 中文按拼音排序（Collator zh_CN），拉丁字母标签排在其后并按字母序
         return byPackage.values.sortedWith(Comparator<LaunchableApp> { a, b -> collator.compare(a.label, b.label) })
+    }
+
+    /** 可见行按需加载图标：LruCache 命中直接显示；未命中在后台线程取一次，完成后刷新列表。 */
+    private fun requestIcon(pkg: String) {
+        if (iconCache.get(pkg) != null) return
+        if (!iconLoading.add(pkg)) return
+        val pm = applicationContext.packageManager
+        ioExecutor.execute {
+            var icon: Drawable? = null
+            try {
+                icon = pm.getApplicationIcon(pkg)
+            } catch (_: Exception) {
+            }
+            if (icon != null) iconCache.put(pkg, icon)
+            iconLoading.remove(pkg)
+            if (icon != null) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) appAdapter.notifyDataSetChanged()
+                }
+            }
+        }
     }
 
     private fun requestAccessibilityEnable() {
@@ -575,8 +602,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun notifyTargetsChanged() {
+    private fun requestServiceConfigRefresh() {
         sendBroadcast(Intent(AdGuardAccessibilityService.ACTION_UPDATE_TARGETS).setPackage(packageName))
+    }
+
+    private fun notifyTargetsChanged() {
+        requestServiceConfigRefresh()
         updateServiceStatus()
     }
 
@@ -687,7 +718,9 @@ class MainActivity : Activity() {
             val app = visible[position]
             val pkg = app.packageName
             val monitored = pkg in selectedSet
-            holder.icon.setImageDrawable(app.icon)
+            val icon = iconCache.get(pkg)
+            holder.icon.setImageDrawable(icon)
+            if (icon == null) requestIcon(pkg)
             holder.name.text = app.label
             holder.pkg.text = pkg
             holder.check.isChecked = monitored

@@ -120,6 +120,8 @@ class GuardEngine {
         private set
     var lastPassiveActionAt: Long = 0L
         private set
+    var lastSelfClickAt: Long = 0L
+        private set
     var watchOrigin: String? = null
         private set
     var watchStartedAt: Long = 0L
@@ -173,6 +175,7 @@ class GuardEngine {
         lastScanAt = 0L
         lastPassiveLookupAt = 0L
         lastPassiveActionAt = 0L
+        lastSelfClickAt = 0L
         watchOrigin = null
         watchStartedAt = 0L
     }
@@ -309,12 +312,23 @@ class GuardEngine {
         lastScanAt = now
     }
 
-    /** 尾部补扫的延迟：取文本查找与全树扫描两项中较早到期的剩余时间（1..SCAN_THROTTLE_MS）。 */
-    fun trailingDelayMs(now: Long): Long {
-        val lookupWait = (TEXT_LOOKUP_THROTTLE_MS - (now - lastLookupAt)).coerceAtLeast(0L)
-        val scanWait = (SCAN_THROTTLE_MS - (now - lastScanAt)).coerceAtLeast(0L)
-        return minOf(lookupWait, scanWait).coerceIn(1L, SCAN_THROTTLE_MS)
+    /**
+     * 固定的 SPLASH 稀疏补扫时点（相对 splashSince 的毫秒偏移）中第 index 个时点相对 now 的剩余延迟。
+     * 补扫不再自我续排：每个时点最多触发一次节流检查，5.5 秒后只靠内容/窗口事件触发。
+     */
+    fun nextSplashTickDelay(index: Int, now: Long): Long {
+        val offset = SPLASH_TICKS_MS[index]
+        return (splashSince + offset - now).coerceAtLeast(0L)
     }
+
+    /** 记录服务自己执行 ACTION_CLICK 的时刻，用于过滤随后由该动作触发的 TYPE_VIEW_CLICKED 回声。 */
+    fun markSelfClick(now: Long) {
+        lastSelfClickAt = now
+    }
+
+    /** 是否是自己点击动作触发的点击事件回声（[SELF_CLICK_IGNORE_MS] 窗口内）。 */
+    fun isSelfClickEcho(now: Long): Boolean =
+        lastSelfClickAt > 0L && now >= lastSelfClickAt && now - lastSelfClickAt <= SELF_CLICK_IGNORE_MS
 
     fun markSplashHandled() {
         splashHandled = true
@@ -469,5 +483,14 @@ class GuardEngine {
         const val HOME_CONFIRM_DELAY_MS = 300L
         const val HOME_CONFIRM_RETRY_MS = 150L
         const val MAX_HOME_CONFIRM_RETRIES = 2
+
+        /** 点击 ACTION_CLICK 后忽略自身触发的 TYPE_VIEW_CLICKED 回声窗口 */
+        const val SELF_CLICK_IGNORE_MS = 500L
+
+        /**
+         * SPLASH 固定稀疏补扫时点（相对 splashSince 的毫秒偏移）：不依赖应用是否发送内容事件，
+         * 也不再像旧尾部补扫那样自我续排；每个时点仍受文本查找 200ms / 全树扫描 650ms 节流约束。
+         */
+        val SPLASH_TICKS_MS = longArrayOf(150, 350, 600, 1000, 1500, 2200, 3000, 4000, 5500)
     }
 }

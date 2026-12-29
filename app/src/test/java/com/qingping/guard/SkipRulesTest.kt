@@ -32,18 +32,44 @@ class SkipRulesTest {
     }
 
     @Test
-    fun explicitAdSkipRequiresAdFeature() {
+    fun explicitAdSkipRequiresAdWording() {
         assertTrue(SkipRules.isExplicitAdSkip("跳过广告"))
         assertTrue(SkipRules.isExplicitAdSkip("跳过开屏广告"))
-        assertTrue(SkipRules.isExplicitAdSkip("跳过5"))
-        assertTrue(SkipRules.isExplicitAdSkip("5s跳过"))
-        assertTrue(SkipRules.isExplicitAdSkip("跳过 5 秒"))
+        assertTrue(SkipRules.isExplicitAdSkip("跳过广告 5s"))
+        assertTrue(SkipRules.isExplicitAdSkip("跳过开屏广告 | 3s"))
         assertTrue(SkipRules.isExplicitAdSkip("Skip Ads"))
-        assertTrue(SkipRules.isExplicitAdSkip("skip in 3s"))
+        assertTrue(SkipRules.isExplicitAdSkip("Skip ad"))
+        // 倒计时/秒数本身不再算强广告特征：可能是视频、播客的快进/快退按钮
+        assertFalse(SkipRules.isExplicitAdSkip("跳过5"))
+        assertFalse(SkipRules.isExplicitAdSkip("5s跳过"))
+        assertFalse(SkipRules.isExplicitAdSkip("跳过 5 秒"))
+        assertFalse(SkipRules.isExplicitAdSkip("skip in 3s"))
+        assertFalse(SkipRules.isExplicitAdSkip("跳过15秒"))
+        assertFalse(SkipRules.isExplicitAdSkip("Skip 10s"))
         assertFalse(SkipRules.isExplicitAdSkip("跳过"))
         assertFalse(SkipRules.isExplicitAdSkip("Skip"))
         assertFalse(SkipRules.isExplicitAdSkip("跳过 >"))
         assertFalse(SkipRules.isExplicitAdSkip("跳过 登录"))
+    }
+
+    @Test
+    fun passiveSafeOnlyAcceptsAdWordedSkipLabels() {
+        val safe = listOf("跳过广告", "跳过开屏广告", "跳过广告 5s", "跳过开屏广告 | 3s", "Skip Ads", "skip ad")
+        for (label in safe) {
+            assertTrue("应允许 PASSIVE 点击: [$label]", SkipRules.isPassiveSafe(label))
+        }
+        // 视频/播客常见快进、快退、倒计时类文案，以及无广告字样的普通“跳过”均不得在 PASSIVE 触发点击
+        val unsafe = listOf(
+            "跳过15秒", "跳过 15 秒", "15s跳过", "跳过15", "Skip 10s", "Skip 15s", "skip in 5s",
+            "跳过5", "跳过5s", "跳过 5 秒", "5s跳过", "跳过", "Skip", "跳过 >"
+        )
+        for (label in unsafe) {
+            assertFalse("不应允许 PASSIVE 点击: [$label]", SkipRules.isPassiveSafe(label))
+        }
+        // “快进 15 秒”本身不是跳过文案，当然也不允许 PASSIVE 点击
+        assertFalse(SkipRules.isSkipLabel("快进15秒"))
+        assertFalse(SkipRules.isPassiveSafe("快进15秒"))
+        assertFalse(SkipRules.isPassiveSafe(null))
     }
 
     @Test

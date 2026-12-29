@@ -22,6 +22,7 @@ class GuardEngineTest {
         const val CHROME = "com.example.chrome"
         const val SYSTEM_UI = "com.android.systemui"
         const val SELF = "com.qingping.guard"
+        val SPLASH_TICKS = longArrayOf(150, 350, 600, 1000, 1500, 2200, 3000, 4000, 5500)
     }
 
     private fun defaultConfig() = GuardEngine.Config(
@@ -195,24 +196,57 @@ class GuardEngineTest {
         val e = engine()
         e.enterSplash(APP, 1_000L)
         assertEquals(GuardEngine.SplashDue(true, true), e.splashCheckDue(1_000L))
-        // 两项都到期时不会走尾部补扫，延迟兜底为 1ms
-        assertEquals(1L, e.trailingDelayMs(1_000L))
 
         e.markLookupAt(1_000L)
         assertEquals(GuardEngine.SplashDue(false, true), e.splashCheckDue(1_100L))
         e.markScanAt(1_100L)
-        // 文本查找还差 100ms、全树扫描还差 650ms → 取较早的 100ms
-        assertEquals(100L, e.trailingDelayMs(1_100L))
+        // 文本查找还差 100ms、全树扫描还差 650ms；节流只决定是否到期，不再生成自我续排的尾部补扫
         assertEquals(GuardEngine.SplashDue(false, false), e.splashCheckDue(1_199L))
-        assertEquals(1L, e.trailingDelayMs(1_199L))
 
         assertEquals(GuardEngine.SplashDue(true, false), e.splashCheckDue(1_200L))
         e.markLookupAt(1_200L)
-        assertEquals(200L, e.trailingDelayMs(1_200L))
 
         // 650ms 后全树扫描也到期
         assertEquals(GuardEngine.SplashDue(true, true), e.splashCheckDue(1_750L))
-        assertEquals(1L, e.trailingDelayMs(1_750L))
+    }
+
+    @Test
+    fun splashFallbackTicksAreFixedSparseAndBounded() {
+        val e = engine()
+        e.enterSplash(APP, 1_000L)
+        // 固定稀疏时点：严格递增、最早 150ms、最晚 5500ms（仍在 12s 开屏窗口内，之后只靠事件触发）
+        val ticks = GuardEngine.SPLASH_TICKS_MS
+        assertEquals(150L, ticks.first())
+        assertEquals(5_500L, ticks.last())
+        for (i in 1 until ticks.size) {
+            assertTrue("时点必须严格递增", ticks[i] > ticks[i - 1])
+        }
+        assertEquals(SPLASH_TICKS.size, ticks.size)
+        assertTrue(ticks.last() < GuardEngine.SPLASH_WINDOW_MS)
+
+        // 相对 splashSince 的剩余延迟
+        assertEquals(150L, e.nextSplashTickDelay(0, 1_000L))
+        assertEquals(1_500L, e.nextSplashTickDelay(4, 1_000L)) // 时点 1500ms 相对 splashSince=1000 → 还剩 1500ms
+        assertEquals(200L, e.nextSplashTickDelay(0, 950L))     // 时点 1150ms，now=950 → 还剩 200ms
+        assertEquals(0L, e.nextSplashTickDelay(0, 2_000L))     // 已过期返回 0，由调用方立即触发一次
+    }
+
+    @Test
+    fun selfClickEchoIsIgnoredOnlyInsideWindow() {
+        val e = engine()
+        assertFalse(e.isSelfClickEcho(1_000L))
+        e.markSelfClick(1_000L)
+        // 自身 ACTION_CLICK 触发的 TYPE_VIEW_CLICKED 回声：窗口内（含边界）忽略
+        assertTrue(e.isSelfClickEcho(1_000L))
+        assertTrue(e.isSelfClickEcho(1_499L))
+        assertTrue(e.isSelfClickEcho(1_500L))
+        // 超过 500ms 后恢复正常归因；时钟回退时也不误吞
+        assertFalse(e.isSelfClickEcho(1_501L))
+        assertFalse(e.isSelfClickEcho(999L))
+
+        e.reset()
+        assertEquals(0L, e.lastSelfClickAt)
+        assertFalse(e.isSelfClickEcho(1_000L))
     }
 
     @Test
@@ -559,6 +593,7 @@ class GuardEngineTest {
         assertEquals(0L, e.watchStartedAt)
         assertFalse(e.pendingHomeConfirm)
         assertEquals(0, e.homeConfirmRetries)
+        assertEquals(0L, e.lastSelfClickAt)
         // 配置保留，重置后仍可正常进入 SPLASH
         assertTrue(e.isSelected(APP))
         e.enterSplash(APP, 5_000L)

@@ -7,9 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.content.pm.ResolveInfo
 import android.graphics.Rect
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -17,7 +15,6 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.view.inputmethod.InputMethodManager
 import java.util.concurrent.Executors
 
 /**
@@ -37,6 +34,14 @@ class AdGuardAccessibilityService : AccessibilityService() {
         val candidates: List<Pair<AccessibilityNodeInfo, String>>
     )
 
+    /** 一次已受理点击的确认上下文：约 300ms 后复查按钮是否消失，仍在则最多再试一次。 */
+    private data class PendingSkipClick(
+        val pkg: String,
+        val label: String,
+        val fromPassive: Boolean,
+        val retriesLeft: Int
+    )
+
     private val db by lazy { QingPingDb.get(applicationContext) }
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -52,15 +57,17 @@ class AdGuardAccessibilityService : AccessibilityService() {
 
     // ---- 状态机（纯 Kotlin，可单测）与内部广播 ----
     private val engine = GuardEngine()
-    private var trailingScanScheduled = false
+    private val configProvider by lazy { ConfigProvider(applicationContext, packageName) }
+    @Volatile
+    private var destroyed = false
+    private var nextSplashTickIndex = 0
     private var appliedFilter: Set<String> = emptySet()
     private var receiverRegistered = false
+    private var pendingSkipClick: PendingSkipClick? = null
 
     private val targetUpdateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            val changed = engine.onConfigUpdated(readConfig())
-            applyPackageFilter()
-            if (changed) beginIdle()
+            requestConfigRefresh()
         }
     }
 
@@ -68,11 +75,14 @@ class AdGuardAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         // 同一实例被系统重连（未走 onDestroy）时，先清掉上一次连接遗留的定时器与状态机状态
         mainHandler.removeCallbacksAndMessages(null)
-        trailingScanScheduled = false
+        nextSplashTickIndex = 0
+        pendingSkipClick = null
+        destroyed = false
         engine.reset()
-        engine.updateConfig(readConfig())
         registerUpdateReceiver()
+        // 配置在后台线程读取期间先把包过滤收窄到自身占位，避免空配置下监听所有应用的事件
         applyPackageFilter(force = true)
+        requestConfigRefresh()
         syncRuntime()
     }
 
@@ -89,26 +99,30 @@ class AdGuardAccessibilityService : AccessibilityService() {
         receiverRegistered = true
     }
 
-    private fun readConfig(): GuardEngine.Config {
-        val selected = QingPingPrefs.selectedPackages(this)
-        val shake = QingPingPrefs.shakePackages(this)
-        val home = queryHomePackages()
-        val redirect = queryRedirectTargets()
-        // 系统浮层 + 输入法：它们的窗口切换不代表用户离开了目标应用，不应中断开屏会话
-        val ignored = SYSTEM_IGNORE_PACKAGES + try {
-            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.enabledInputMethodList.map { it.packageName }
-        } catch (_: Exception) {
-            emptyList()
+    /**
+     * 在后台线程重读配置（勾选/摇一摇、默认桌面、跳转目标、输入法包名），再切回主线程应用。
+     * 引擎保存配置快照，事件入口只读快照；主线程不做 PackageManager / InputMethodManager 查询。
+     */
+    private fun requestConfigRefresh() {
+        if (destroyed) return
+        val executor = ioExecutor
+        try {
+            executor.execute {
+                val config = try { configProvider.readConfig() } catch (_: Exception) { null }
+                if (config != null) {
+                    mainHandler.post { applyConfig(config) }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // 服务已销毁、线程池已关闭：丢弃本次刷新
         }
-        return GuardEngine.Config(
-            selfPackage = packageName,
-            selectedPackages = selected,
-            shakePackages = shake,
-            homePackages = home,
-            redirectTargets = redirect,
-            ignoredPackages = ignored
-        )
+    }
+
+    private fun applyConfig(config: GuardEngine.Config) {
+        if (destroyed) return
+        val changed = engine.onConfigUpdated(config)
+        applyPackageFilter()
+        if (changed) beginIdle()
     }
 
     /**
@@ -133,57 +147,10 @@ class AdGuardAccessibilityService : AccessibilityService() {
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun queryActivities(intent: Intent): List<ResolveInfo> {
-        val pm = packageManager
-        return if (Build.VERSION.SDK_INT >= 33) {
-            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
-        } else {
-            pm.queryIntentActivities(intent, 0)
-        }
-    }
-
-    private fun queryHomePackages(): Set<String> {
-        val result = mutableSetOf<String>()
-        try {
-            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-            // 优先取系统当前默认桌面（resolveActivity + MATCH_DEFAULT_ONLY）。
-            // 不能把 queryIntentActivities 的结果全算作桌面：ColorOS 的 com.android.settings/.FallbackHome
-            // 也声明了 HOME intent，会让“打开系统设置”被误判成“回到桌面”。
-            val resolved = if (Build.VERSION.SDK_INT >= 33) {
-                packageManager.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
-            }
-            val resolvedPkg = resolved?.activityInfo?.packageName
-            if (resolvedPkg != null) {
-                result.add(resolvedPkg)
-            } else {
-                queryActivities(intent).mapNotNullTo(result) { it.activityInfo?.packageName }
-            }
-        } catch (_: Exception) { }
-        result.remove(packageName)
-        return result
-    }
-
-    private fun queryRedirectTargets(): Set<String> {
-        val packages = REDIRECT_TARGET_PACKAGES.toMutableSet()
-        try {
-            val https = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.invalid/"))
-                .addCategory(Intent.CATEGORY_BROWSABLE)
-            queryActivities(https).mapNotNullTo(packages) { it.activityInfo?.packageName }
-            // 应用商店：动态枚举本机能处理 market:// 的商店，补足硬编码清单对国内厂商商店的遗漏
-            val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.example"))
-                .addCategory(Intent.CATEGORY_BROWSABLE)
-            queryActivities(market).mapNotNullTo(packages) { it.activityInfo?.packageName }
-        } catch (_: Exception) { }
-        packages.remove(packageName)
-        return packages
-    }
-
     override fun onDestroy() {
+        destroyed = true
         mainHandler.removeCallbacksAndMessages(null)
+        pendingSkipClick = null
         ioExecutor.shutdown()
         engine.reset()
         syncRuntime()
@@ -292,20 +259,24 @@ class AdGuardAccessibilityService : AccessibilityService() {
     /** 状态机刚进入（或重新进入）SPLASH：重置开屏会话相关定时器并同步运行态。 */
     private fun beginSplashSession() {
         mainHandler.removeCallbacks(homeConfirmRunnable)
-        cancelTrailingScan()
+        cancelSplashTicks()
+        cancelPendingSkipVerify()
         cancelWatchTimer()
         mainHandler.removeCallbacks(shakeRunnable)
         mainHandler.removeCallbacks(splashTimeoutRunnable)
         mainHandler.postDelayed(splashTimeoutRunnable, GuardEngine.SPLASH_WINDOW_MS)
         val pkg = engine.targetPackage
         if (pkg != null && engine.isShakeEnabled(pkg)) mainHandler.postDelayed(shakeRunnable, SHAKE_POLL_MS)
+        nextSplashTickIndex = 0
+        postNextSplashTick()
         syncRuntime()
     }
 
     /** 状态机刚进入 IDLE：停掉全部会话级定时器并同步运行态。 */
     private fun beginIdle() {
         mainHandler.removeCallbacks(homeConfirmRunnable)
-        cancelTrailingScan()
+        cancelSplashTicks()
+        cancelPendingSkipVerify()
         cancelWatchTimer()
         mainHandler.removeCallbacks(shakeRunnable)
         mainHandler.removeCallbacks(splashTimeoutRunnable)
@@ -314,15 +285,38 @@ class AdGuardAccessibilityService : AccessibilityService() {
 
     private val splashTimeoutRunnable = Runnable {
         if (engine.onSplashTimeout()) {
-            cancelTrailingScan()
+            cancelSplashTicks()
             mainHandler.removeCallbacks(shakeRunnable)
             syncRuntime()
         }
     }
 
-    private fun cancelTrailingScan() {
-        mainHandler.removeCallbacks(trailingScanRunnable)
-        trailingScanScheduled = false
+    /** 固定稀疏补扫：每个时点只触发一次节流检查，不自我续排；时点表走完（5.5s）后只靠事件触发。 */
+    private fun postNextSplashTick() {
+        if (engine.state != GuardEngine.State.SPLASH) return
+        if (nextSplashTickIndex >= GuardEngine.SPLASH_TICKS_MS.size) return
+        val delay = engine.nextSplashTickDelay(nextSplashTickIndex, SystemClock.elapsedRealtime())
+        mainHandler.postDelayed(splashTickRunnable, delay.coerceAtLeast(1L))
+    }
+
+    private val splashTickRunnable = object : Runnable {
+        override fun run() {
+            nextSplashTickIndex++
+            if (engine.state != GuardEngine.State.SPLASH) return
+            val pkg = engine.targetPackage ?: return
+            handleSplashEvent(pkg, SystemClock.elapsedRealtime())
+            postNextSplashTick()
+        }
+    }
+
+    private fun cancelSplashTicks() {
+        mainHandler.removeCallbacks(splashTickRunnable)
+        nextSplashTickIndex = 0
+    }
+
+    private fun cancelPendingSkipVerify() {
+        mainHandler.removeCallbacks(skipVerifyRunnable)
+        pendingSkipClick = null
     }
 
     private fun cancelWatchTimer() {
@@ -333,11 +327,10 @@ class AdGuardAccessibilityService : AccessibilityService() {
 
     private fun handleSplashEvent(pkg: String, now: Long) {
         if (engine.state != GuardEngine.State.SPLASH || engine.targetPackage != pkg || engine.splashHandled) return
+        // 已受理一次点击、正在等待 300ms 后复查按钮：期间不再扫描/重复点击
+        if (pendingSkipClick != null) return
         val due = engine.splashCheckDue(now)
-        if (!due.lookupDue && !due.scanDue) {
-            scheduleTrailingScan(now)
-            return
-        }
+        if (!due.lookupDue && !due.scanDue) return
         val root = rootInActiveWindow ?: run { logD { "splash: root null" }; return }
         try {
             if (root.packageName?.toString() != pkg) {
@@ -368,9 +361,6 @@ class AdGuardAccessibilityService : AccessibilityService() {
                     recycleCandidates(scan.candidates)
                 }
             }
-
-            // 仍有被节流跳过的检查（例如只做了其中一项）：按到期时间补一次尾部扫描
-            if (!due.lookupDue || !due.scanDue) scheduleTrailingScan(now)
         } finally {
             root.recycle()
         }
@@ -378,19 +368,6 @@ class AdGuardAccessibilityService : AccessibilityService() {
 
     private fun recycleCandidates(candidates: List<Pair<AccessibilityNodeInfo, String>>) {
         for ((node, _) in candidates) node.recycle()
-    }
-
-    private fun scheduleTrailingScan(now: Long) {
-        if (trailingScanScheduled) return
-        trailingScanScheduled = true
-        mainHandler.postDelayed(trailingScanRunnable, engine.trailingDelayMs(now))
-    }
-
-    private val trailingScanRunnable = Runnable {
-        trailingScanScheduled = false
-        if (engine.state != GuardEngine.State.SPLASH) return@Runnable
-        val pkg = engine.targetPackage ?: return@Runnable
-        handleSplashEvent(pkg, SystemClock.elapsedRealtime())
     }
 
     /**
@@ -437,10 +414,9 @@ class AdGuardAccessibilityService : AccessibilityService() {
             logD { "splash: clickSkipTarget failed for $label" }
             return false
         }
-        logD { "splash: clicked $label" }
-
-        engine.markSplashHandled()
-        recordAsync(pkg, QingPingDb.KIND_SPLASH)
+        // performAction 返回 true 只代表系统受理了动作，需约 300ms 后复查按钮是否消失，确认消失才记数
+        logD { "splash: click accepted for $label, verify in ${CLICK_VERIFY_DELAY_MS}ms" }
+        scheduleSkipClickVerify(pkg, label, fromPassive = false)
         return true
     }
 
@@ -511,7 +487,11 @@ class AdGuardAccessibilityService : AccessibilityService() {
                     cur.getBoundsInScreen(bounds)
                     val area = bounds.width().toLong().coerceAtLeast(0) * bounds.height().toLong().coerceAtLeast(0)
                     val tooLarge = screenArea > 0 && area > (screenArea * MAX_CLICK_TARGET_AREA_RATIO).toLong()
-                    if (!tooLarge && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                    if (!tooLarge && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        // 自己的点击可能随后触发 TYPE_VIEW_CLICKED（例如点到父容器时子树含“广告”）：记录时刻以便过滤回声
+                        engine.markSelfClick(SystemClock.elapsedRealtime())
+                        return true
+                    }
                 }
                 if (depth == MAX_CLICK_ANCESTOR_DEPTH) break
                 val parent = cur.parent ?: break
@@ -578,29 +558,31 @@ class AdGuardAccessibilityService : AccessibilityService() {
 
     /** 由事件入口在引擎判定到期（planPassiveLookup）后调用：只做节点查找与点击。 */
     private fun passiveLookup(pkg: String, now: Long) {
+        if (pendingSkipClick != null) return
         val root = rootInActiveWindow ?: return
         try {
             if (root.packageName?.toString() != pkg) return
             val candidates = findSkipCandidatesByText(root, pkg)
             if (candidates.isEmpty()) return
             try {
-                // PASSIVE 阶段只接受带明确广告特征的跳过文案，不做位置启发式；按优先级逐个尝试
+                // PASSIVE 阶段只接受带强广告特征的跳过文案（跳过广告 / Skip ad(s)），不做位置启发式；
+                // “跳过15秒 / Skip 10s / skip in 5s”等带倒计时/秒数的普通跳过文案可能只是播放器快进/快退按钮，一律拒绝。
                 val ordered = candidates.sortedByDescending { (_, label) ->
                     SkipCandidatePolicy.rank(
-                        explicit = SkipRules.isExplicitAdSkip(label),
+                        explicit = SkipRules.isPassiveSafe(label),
                         likelyPosition = false,
                         hasAdMarkerOnScreen = null
                     )
                 }
                 for ((node, label) in ordered) {
-                    val explicit = SkipRules.isExplicitAdSkip(label)
-                    logD { "passive: lookup found=$label explicit=$explicit visible=${node.isVisibleToUser} winOk=${node.windowId == root.windowId}" }
-                    if (!explicit) continue
+                    val passiveSafe = SkipRules.isPassiveSafe(label)
+                    logD { "passive: lookup found=$label safe=$passiveSafe visible=${node.isVisibleToUser} winOk=${node.windowId == root.windowId}" }
+                    if (!passiveSafe) continue
                     if (!node.isVisibleToUser || node.windowId != root.windowId) continue
                     if (clickSkipTarget(node, safeScreenArea(root))) {
                         engine.markPassiveAction(now)
-                        logD { "passive: clicked $label" }
-                        recordAsync(pkg, QingPingDb.KIND_SPLASH)
+                        logD { "passive: click accepted for $label, verify in ${CLICK_VERIFY_DELAY_MS}ms" }
+                        scheduleSkipClickVerify(pkg, label, fromPassive = true)
                         break
                     }
                 }
@@ -612,9 +594,113 @@ class AdGuardAccessibilityService : AccessibilityService() {
         }
     }
 
+    // ======================== 点击确认（ACTION_CLICK 返回 true ≠ 跳过成功） ========================
+
+    private fun scheduleSkipClickVerify(pkg: String, label: String, fromPassive: Boolean) {
+        mainHandler.removeCallbacks(skipVerifyRunnable)
+        pendingSkipClick = PendingSkipClick(pkg, label, fromPassive, retriesLeft = 1)
+        mainHandler.postDelayed(skipVerifyRunnable, CLICK_VERIFY_DELAY_MS)
+    }
+
+    private val skipVerifyRunnable = Runnable { verifyPendingSkipClick() }
+
+    /**
+     * 点击受理约 300ms 后复查：按钮已消失（或窗口已不是该应用）才记录统计；
+     * 仍在则最多再点一次（同一次受理只重试一次），复查仍不消失则不记数，避免把未生效的点击计入统计。
+     */
+    private fun verifyPendingSkipClick() {
+        val pending = pendingSkipClick ?: return
+        pendingSkipClick = null
+        if (engine.targetPackage != pending.pkg) return
+        val sameState = if (pending.fromPassive) {
+            engine.state == GuardEngine.State.PASSIVE
+        } else {
+            engine.state == GuardEngine.State.SPLASH && !engine.splashHandled
+        }
+        if (!sameState) return
+
+        val root = rootInActiveWindow
+        if (root == null) {
+            confirmSkipGone(pending)
+            return
+        }
+        try {
+            if (root.packageName?.toString() != pending.pkg) {
+                confirmSkipGone(pending)
+                return
+            }
+            val candidates = findSkipCandidatesByText(root, pending.pkg)
+            try {
+                val remaining = candidates.filter { (node, label) ->
+                    node.isVisibleToUser && node.windowId == root.windowId &&
+                        if (pending.fromPassive) SkipRules.isPassiveSafe(label)
+                        else isSameSkipButtonLabel(pending.label, label)
+                }
+                if (remaining.isEmpty()) {
+                    confirmSkipGone(pending)
+                    return
+                }
+                if (pending.retriesLeft > 0) {
+                    val screenArea = safeScreenArea(root)
+                    var clicked = false
+                    for ((node, label) in remaining) {
+                        if (clickSkipTarget(node, screenArea)) {
+                            clicked = true
+                            logD { "skip verify: $label still present, retried click accepted" }
+                            break
+                        }
+                    }
+                    if (clicked) {
+                        pendingSkipClick = PendingSkipClick(pending.pkg, pending.label, pending.fromPassive, retriesLeft = 0)
+                        mainHandler.postDelayed(skipVerifyRunnable, CLICK_VERIFY_DELAY_MS)
+                        return
+                    }
+                }
+                // 重试一次后按钮仍在（或再次点击未被受理）：不记统计；SPLASH 结束本会话尝试，PASSIVE 留待冷却后的下一次低频查找
+                logD { "skip verify: ${pending.label} still present after retries, not recorded" }
+                if (!pending.fromPassive) engine.markSplashHandled()
+            } finally {
+                recycleCandidates(candidates)
+            }
+        } finally {
+            root.recycle()
+        }
+    }
+
+    private fun confirmSkipGone(pending: PendingSkipClick) {
+        if (pending.fromPassive) {
+            if (engine.state == GuardEngine.State.PASSIVE && engine.targetPackage == pending.pkg) {
+                logD { "skip verify: ${pending.label} gone, record passive click" }
+                recordAsync(pending.pkg, QingPingDb.KIND_SPLASH)
+            }
+        } else {
+            if (engine.state == GuardEngine.State.SPLASH && engine.targetPackage == pending.pkg && !engine.splashHandled) {
+                logD { "skip verify: ${pending.label} gone, record splash click" }
+                engine.markSplashHandled()
+                cancelSplashTicks()
+                recordAsync(pending.pkg, QingPingDb.KIND_SPLASH)
+            }
+        }
+    }
+
+    /** 倒计时文案可能从“跳过5”变为“跳过4”：忽略数字与空白后比较是否同一类跳过按钮。 */
+    private fun isSameSkipButtonLabel(original: String, current: String): Boolean {
+        if (original == current) return true
+        return skipLabelFamily(original) == skipLabelFamily(current)
+    }
+
+    private fun skipLabelFamily(label: String): String =
+        label.replace(Regex("\\d+"), "").replace(Regex("\\s+"), "").lowercase(java.util.Locale.ROOT)
+
     // ======================== 点击归因 ========================
 
     private fun onViewClicked(pkg: String, event: AccessibilityEvent, now: Long) {
+        // 自己执行 ACTION_CLICK 可能触发 TYPE_VIEW_CLICKED（点到父容器时子树里的“跳过广告”还会命中归因），
+        // 500ms 内的点击回声直接忽略：不统计为用户点击、不取消摇一摇、不进入 WATCH。
+        if (engine.isSelfClickEcho(now)) {
+            logD { "click ignored: self-click echo within ${GuardEngine.SELF_CLICK_IGNORE_MS}ms" }
+            return
+        }
         val plan = engine.planClick(pkg) ?: return
         if (plan.cancelShake) mainHandler.removeCallbacks(shakeRunnable)
         if (!plan.evaluateAttribution) return
@@ -833,29 +919,9 @@ class AdGuardAccessibilityService : AccessibilityService() {
         private const val MAX_ATTRIBUTION_ANCESTOR_AREA_RATIO = 0.5f
         private const val WATCH_POLL_MS = 200L
         private const val SHAKE_POLL_MS = 200L
+        /** 点击受理后复查按钮是否消失的延迟；复查仍在最多再点一次 */
+        private const val CLICK_VERIFY_DELAY_MS = 300L
 
         private val SKIP_TEXT_QUERIES = arrayOf("跳过", "skip")
-        private val SYSTEM_IGNORE_PACKAGES = setOf(
-            "android", "com.android.systemui", "com.android.permissioncontroller",
-            "com.google.android.permissioncontroller", "com.android.packageinstaller",
-            "com.google.android.packageinstaller", "com.android.phone", "com.android.server.telecom"
-        )
-
-        /**
-         * 硬编码兜底：浏览器动态列举自 https VIEW + BROWSABLE，商店动态列举自 market:// VIEW + BROWSABLE；
-         * 这里的包名只用于补齐查询不到或未声明 market 协议的常见浏览器/应用商店/安装器。
-         * （com.miui.packageinstaller 是安装确认页：广告触发下载安装流程时也执行一次返回，保留。）
-         */
-        private val REDIRECT_TARGET_PACKAGES = setOf(
-            // 浏览器
-            "com.android.chrome", "com.android.browser", "com.heytap.browser", "com.oplus.browser",
-            "com.mi.globalbrowser", "com.sec.android.app.sbrowser", "org.mozilla.firefox",
-            "com.microsoft.emmx", "com.huawei.browser", "com.vivo.browser", "com.tencent.mtt", "com.oppo.browser",
-            // 应用商店 / 安装确认页
-            "com.google.android.vending", "com.oplus.appstore", "com.heytap.market",
-            "com.huawei.appmarket", "com.hihonor.appmarket", "com.xiaomi.market", "com.bbk.appstore",
-            "com.oppo.market", "com.tencent.android.qqdownloader", "com.wandoujia.phoenix2",
-            "com.sec.android.app.samsungapps", "com.miui.packageinstaller"
-        )
     }
 }

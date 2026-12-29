@@ -178,3 +178,43 @@
 - **版本**：`versionCode 8` / `versionName 0.1.7`。
 - **验证（2026-12-27，本机离线用缓存 Gradle 8.14.5）**：`:app:testDebugUnitTest` 46/46 通过（AppFilter 9、GuardEngine 21、LogFilters 3、LogKind 2、Pinyin 3、SkipCandidatePolicy 3、SkipRules 5）；`:app:assembleDebug` 成功（908,979 B）、`:app:assembleRelease`（R8 + 资源压缩 + lintVitalRelease）成功（63,177 B）。
 - **尚未完成真机验证**（本轮未连接/操作真机设备）；0.1.7 仅调整状态守卫、扫描可编辑节点过滤与界面文案。
+
+## 0.1.8 变更（2026-12-29：外部静态 review 复核与处理）
+
+对应外部 review（静态审查，未编译/未跑单测/未上真机）的 P0/P1/P2 与架构建议；逐条核对代码后处理如下。
+
+- **P0 收紧跳过文案，修复视频/播客“带数字跳过文案”误点（已确认并修复）**：
+  - 复核说明：字面“快进15秒”本身不满足 `isSkipLabel` 整串匹配；真正会被误点的是 `跳过15秒 / 跳过 15 秒 / Skip 10s / skip in 5s` 等带数字/“秒”的跳过类文案——旧 `isExplicitAdSkip` 把“含数字/秒/skip in N”一律算作强广告特征，`PASSIVE` 会直接点击。
+  - `SkipRules`：`EXPLICIT_AD_SKIP_REGEX` 收窄为 `跳过(?:开屏)?广告|skip\s*ads?`；`isExplicitAdSkip` 不再把数字/“秒”/`skip in N` 视为强广告特征；新增 `isPassiveSafe`（= `isExplicitAdSkip`，仅供 `PASSIVE` 使用）。`SPLASH` 阶段无广告字样的倒计时/普通跳过文案需满足右上角位置或全树扫描时屏幕有广告标记（`SkipCandidatePolicy` 规则不变，语义随 `isExplicitAdSkip` 收紧）。
+  - `AdGuardAccessibilityService.passiveLookup` 改用 `isPassiveSafe`，日志字段由 `explicit` 改为 `safe`。
+  - `SkipRulesTest`：调整强广告特征断言并新增 `passiveSafeOnlyAcceptsAdWordedSkipLabels`（`跳过15秒 / 跳过 15 秒 / Skip 10s / skip in 5s / 跳过5` 等反例均拒绝；`跳过广告 / 跳过开屏广告 / Skip Ad(s)` 通过；`快进15秒` 既不是跳过文案也不允许 PASSIVE 点击）。
+
+- **P1-1 尾部补扫自我续排（已确认并修复）**：
+  - 复核确认：`handleSplashEvent` 末尾在 `!due.lookupDue || !due.scanDue` 时继续 `scheduleTrailingScan`，文本查找 200ms 与全树扫描 650ms 节流相位错开后会交替续排，直到 12s 超时。
+  - 删除 `GuardEngine.trailingDelayMs` 与服务 `trailingScanRunnable / scheduleTrailingScan / cancelTrailingScan`；改为 `GuardEngine.SPLASH_TICKS_MS = [150, 350, 600, 1000, 1500, 2200, 3000, 4000, 5500]` 固定稀疏时点表 + `nextSplashTickDelay(index, now)`。服务在 `beginSplashSession` 启动单链时点（`nextSplashTickIndex`），每个时点只调用一次 `handleSplashEvent`（仍受 200ms/650ms 节流约束）并排下一个固定时点，不因“某项未到期”续排；5.5s 后不再有补扫，只靠内容/窗口事件触发；`SPLASH` 超时/跳走/确认成功时取消。
+  - `GuardEngineTest`：删除尾部补扫断言，新增 `splashFallbackTicksAreFixedSparseAndBounded`。
+
+- **P1-2 `notificationTimeout="120"`（已按建议改为 0）**：
+  - `accessibility_service_config.xml` 改为 `android:notificationTimeout="0"`，节流全部在应用内做（20ms/200ms/650ms 等常量与 `splashCheckDue`）。说明：AOSP 各版本/国产 ROM 对内容事件与窗口切换事件的通知节流/合并实现可能不同，本轮无法在真机对比，已列入真机对比待办。
+
+- **P1-3 `performAction` 返回 true ≠ 跳过成功（已实现点击后复查与一次重试）**：
+  - 服务新增 `PendingSkipClick` 与 `scheduleSkipClickVerify / verifyPendingSkipClick / confirmSkipGone`：点击受理后不立即 `markSplashHandled` / 记统计，约 300ms 后（`CLICK_VERIFY_DELAY_MS`）复查活动窗口：若窗口已不是该应用或活动窗口为空按已消失处理；否则用 `findAccessibilityNodeInfosByText` 复查同类跳过按钮（`SPLASH` 按忽略数字/空白后的同族标签匹配倒计时变化；`PASSIVE` 只认 `isPassiveSafe`）。仍在则最多再点一次（`retriesLeft` 1→0）；消失才记录 `KIND_SPLASH`，`SPLASH` 同时 `markSplashHandled` 并停止补扫；两次后仍存在（或再次点击未被受理）则不记统计，`SPLASH` 结束本会话尝试（`markSplashHandled`），`PASSIVE` 留待 3 秒冷却后的下一次低频查找。等待复查期间 `handleSplashEvent/passiveLookup` 不重复扫描或点击；进入新会话/IDLE/服务销毁时清除挂起复查。
+
+- **P1-4 自己的点击进入归因（已确认并修复）**：
+  - `clickSkipTarget` 在 `ACTION_CLICK` 返回 true 时调用 `engine.markSelfClick(elapsedRealtime)`；`GuardEngine` 新增 `lastSelfClickAt / markSelfClick / isSelfClickEcho`（窗口 `SELF_CLICK_IGNORE_MS = 500ms`，含边界，时钟回退不误吞；`reset` 清零）。`onViewClicked` 在 `planClick` 之前检查 `isSelfClickEcho`，命中直接忽略：不进入 WATCH、不增加 `clicksInSplash`、不取消摇一摇。新增 `GuardEngineTest.selfClickEchoIsIgnoredOnlyInsideWindow`。
+
+- **P1-5 桌面包名过期（已修复）**：
+  - `MainActivity.onResume` 新增发送 `ACTION_UPDATE_TARGETS` 广播（抽出 `requestServiceConfigRefresh()`，`notifyTargetsChanged` 复用）；服务收到后重读配置、最新默认桌面包、跳转目标与输入法并重设包过滤。首页从设置/其他界面返回时也会刷新配置，用户换默认桌面后回桌面可被识别。
+
+- **架构：`ConfigProvider`（已拆出；副作用列表与 `UiNode` 节点操作抽象暂缓）**：
+  - 新增 `ConfigProvider.kt`：集中 `QingPingPrefs` 读取、`queryHomePackages`（默认桌面 + `MATCH_DEFAULT_ONLY` 防 ColorOS FallbackHome 误判）、`queryRedirectTargets`（https/market + 兜底清单）、`enabledInputMethodPackages` 与 `SYSTEM_IGNORE_PACKAGES`；`readConfig()` 返回 `GuardEngine.Config`。
+  - 服务改为 `ioExecutor` 后台读取配置后 `mainHandler.post { applyConfig }`，主线程不再做 PackageManager / InputMethodManager 查询；连接瞬间先把包过滤收窄到自身占位，配置到达后 `applyPackageFilter()` 生效；移除服务内旧 `readConfig / queryActivities / queryHomePackages / queryRedirectTargets` 与常量。
+  - **暂缓并记录**：(a) `GuardEngine` 改为返回 `Effect` 列表由服务统一执行（当前决策类 + 服务执行结构已有 23 条引擎单测，改动面大且需真机回归，留待独立重构轮）；(b) `SkipFinder / ClickExecutor / AdAttribution` + `UiNode` 抽取（B5/C5 仍缺真机覆盖，先保持可用的 Android 实现，待真机样本补齐后再拆并补 JVM 单测）。不引入协程、DI 或 Compose。
+
+- **P2 首页加载（已实现名称先行 + 图标异步 LruCache）**：
+  - `LaunchableApp` 移除 `icon` 字段（测试构造同步更新）；`queryLaunchableApps` 只取标签、拼音键并按拼音排序，不再预取 119 个图标；日志改为 `loadApps: N apps (names only) in Xms`。
+  - `MainActivity` 新增 `LruCache<String, Drawable>(128)` 与 `iconLoading` 并发集合；`AppAdapter.getView` 命中缓存直接显示，未命中调用 `requestIcon(pkg)` 在 `ioExecutor` 后台取图标，完成后 UI 线程刷新（已销毁/结束时跳过）。`onDestroy` 仍关闭线程池。真机降幅待实测。
+
+- **版本**：`versionCode 9` / `versionName 0.1.8`。
+- **验证（2026-12-29，本机离线用缓存 Gradle 8.14.5）**：`:app:testDebugUnitTest` 49/49 通过（AppFilter 9、GuardEngine 23、LogFilters 3、LogKind 2、Pinyin 3、SkipCandidatePolicy 3、SkipRules 6）；`:app:assembleDebug` 成功（914,500 B）；`:app:assembleRelease`（R8 + 资源压缩 + lintVitalRelease）成功（65,121 B）。编译告警仍仅 `AccessibilityNodeInfo.recycle()` API 33+ 废弃提示。
+- **尚未完成真机验证**：本轮未连接/操作真机；需真机确认 `notificationTimeout=0` 前后点击耗时与扫描次数、点击 300ms 复查/重试在真实广告上的表现、自点击回声过滤是否影响正常点击归因、首页图标异步加载的首屏耗时与滚动体验、默认桌面切换后的回桌面识别；B5/C5 仍为历史未触发项。
